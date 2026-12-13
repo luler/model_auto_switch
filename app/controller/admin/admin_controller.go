@@ -305,6 +305,8 @@ func (c *AdminController) SaveConfig(ctx *gin.Context) {
 		return
 	}
 
+	trimModelMappings(&req)
+
 	if err := validateSaveConfigRequest(&req); err != nil {
 		response_helper.Fail(ctx, err.Error())
 		return
@@ -331,6 +333,17 @@ func (c *AdminController) SaveConfig(ctx *gin.Context) {
 
 	log_helper.Info("⚙️ 配置已更新并重载")
 	response_helper.Success(ctx, "保存成功")
+}
+
+// trimModelMappings 清理所有供应商模型映射名称两端的空白字符
+func trimModelMappings(req *SaveConfigRequest) {
+	for pIdx := range req.Providers {
+		for mIdx := range req.Providers[pIdx].ModelMappings {
+			mapping := &req.Providers[pIdx].ModelMappings[mIdx]
+			mapping.Upstream = strings.TrimSpace(mapping.Upstream)
+			mapping.Alias = strings.TrimSpace(mapping.Alias)
+		}
+	}
 }
 
 func validateSaveConfigRequest(req *SaveConfigRequest) error {
