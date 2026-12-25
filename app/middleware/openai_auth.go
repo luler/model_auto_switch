@@ -5,15 +5,24 @@ import (
 	"gin_base/app/model"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 const authAPIKeyContextKey = "openai_auth_api_key"
 
+// APIKeyEntry 运行时只读 API Key 索引条目（配置 + 无锁原子最后使用时间戳）
+type APIKeyEntry struct {
+	Config   appconfig.APIKeyConfig
+	LastUsed *atomic.Int64 // Unix 秒级时间戳，0 表示尚未使用
+}
+
 // APIKeyLookup 定义动态获取只读 API Key 索引快照的接口
 type APIKeyLookup interface {
-	APIKeySnapshot() map[string]appconfig.APIKeyConfig
+	APIKeySnapshot() map[string]APIKeyEntry
+	MarkKeyUsageDirty()
 }
 
 func abortUnauthorized(c *gin.Context, errType, message string) {
@@ -21,7 +30,7 @@ func abortUnauthorized(c *gin.Context, errType, message string) {
 	c.Abort()
 }
 
-// OpenAIAuth 动态 API Key 认证中间件（无锁热重载 + 模型权限传递）
+// OpenAIAuth 动态 API Key 认证中间件（无锁热重载 + 模型权限传递 + 无锁使用时间记录）
 func OpenAIAuth(lookup APIKeyLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if lookup == nil {
@@ -48,17 +57,26 @@ func OpenAIAuth(lookup APIKeyLookup) gin.HandlerFunc {
 			return
 		}
 
-		keyCfg, exists := keyMap[strings.TrimSpace(parts[1])]
+		entry, exists := keyMap[strings.TrimSpace(parts[1])]
 		if !exists {
 			abortUnauthorized(c, "invalid_api_key", "Invalid API key")
 			return
 		}
-		if !keyCfg.IsEnabled() {
+		if !entry.Config.IsEnabled() {
 			abortUnauthorized(c, "invalid_api_key", "API key is disabled")
 			return
 		}
 
-		c.Set(authAPIKeyContextKey, keyCfg)
+		// 同秒内仅一次原子读，避免高并发下的写争用和磁盘 I/O
+		if entry.LastUsed != nil {
+			now := time.Now().Unix()
+			if entry.LastUsed.Load() != now {
+				entry.LastUsed.Store(now)
+				lookup.MarkKeyUsageDirty()
+			}
+		}
+
+		c.Set(authAPIKeyContextKey, entry.Config)
 		c.Next()
 	}
 }

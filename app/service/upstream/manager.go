@@ -3,16 +3,13 @@ package upstream
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"gin_base/app/helper/log_helper"
+	"gin_base/app/helper/persist_helper"
 	"io"
 	"math"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,9 +101,8 @@ type Provider struct {
 }
 
 const (
-	defaultStatsPersistPath     = "runtime/model_stats.json"
-	defaultStatsPersistInterval = 10 * time.Second
-	statsDateLayout             = "2006-01-02"
+	defaultStatsPersistPath = "runtime/model_stats.json"
+	statsDateLayout         = "2006-01-02"
 )
 
 // ProviderModelHealth 供应商模型健康信息
@@ -153,7 +149,6 @@ type Manager struct {
 	recoveryMaxInterval   time.Duration // 恢复检查最大间隔
 	healthCheckPeriod     time.Duration // 健康检查周期
 	statsPersistPath      string        // 模型统计持久化文件路径
-	statsPersistEvery     time.Duration // 模型统计持久化周期
 	currentStatsDate      atomic.Value  // 当前统计日期（YYYY-MM-DD）
 	dailyStatsMu          sync.RWMutex
 
@@ -184,7 +179,6 @@ func NewManager(configs []ProviderConfig, mgrConfig ManagerConfig) *Manager {
 		recoveryMaxInterval:   mgrConfig.RecoveryMaxInterval,
 		healthCheckPeriod:     mgrConfig.HealthCheckPeriod,
 		statsPersistPath:      defaultStatsPersistPath,
-		statsPersistEvery:     defaultStatsPersistInterval,
 		stopChan:              make(chan struct{}),
 	}
 	m.currentStatsDate.Store(currentStatsDate())
@@ -565,14 +559,11 @@ func (m *Manager) currentDate() string {
 	return date
 }
 
-// StartBackgroundWorkers 启动后台任务
+// StartBackgroundWorkers 启动后台健康检查任务
 func (m *Manager) StartBackgroundWorkers() {
 	m.startOnce.Do(func() {
 		m.workerWg.Add(1)
 		go m.startHealthCheck()
-
-		m.workerWg.Add(1)
-		go m.startStatsPersistence()
 	})
 }
 
@@ -725,59 +716,21 @@ func (m *Manager) ImportStatsSnapshot(snapshot StatsSnapshotFile) {
 
 // LoadStatsFromFile 从JSON文件恢复模型统计
 func (m *Manager) LoadStatsFromFile() error {
-	data, err := os.ReadFile(m.statsPersistPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-
 	var snapshot StatsSnapshotFile
-	if err := json.Unmarshal(data, &snapshot); err != nil {
+	loaded, err := persist_helper.LoadJSONFile(m.statsPersistPath, &snapshot)
+	if err != nil || !loaded {
 		return err
 	}
-
 	m.ImportStatsSnapshot(snapshot)
 	return nil
 }
 
-// SaveStatsToFile 将模型统计写入JSON文件
+// SaveStatsToFile 将模型统计原子写入JSON文件
 func (m *Manager) SaveStatsToFile() error {
 	m.saveMutex.Lock()
 	defer m.saveMutex.Unlock()
 
-	snapshot := m.buildStatsSnapshot()
-	data, err := json.MarshalIndent(snapshot, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	dir := filepath.Dir(m.statsPersistPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	return os.WriteFile(m.statsPersistPath, data, 0644)
-}
-
-// startStatsPersistence 启动模型统计持久化（统计 + 健康状态一并落盘）
-func (m *Manager) startStatsPersistence() {
-	defer m.workerWg.Done()
-
-	ticker := time.NewTicker(m.statsPersistEvery)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-m.stopChan:
-			return
-		case <-ticker.C:
-			if err := m.SaveStatsToFile(); err != nil {
-				log_helper.Warning(fmt.Sprintf("💾 Save model stats failed: %v", err))
-			}
-		}
-	}
+	return persist_helper.SaveJSONFileAtomic(m.statsPersistPath, m.buildStatsSnapshot())
 }
 
 // startHealthCheck 启动健康检查
@@ -1075,14 +1028,11 @@ func (m *Manager) CheckHealthNow(providerName, upstreamModel string) []HealthChe
 	return results
 }
 
-// Stop 停止管理器
+// Stop 停止管理器后台健康检查
 func (m *Manager) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stopChan)
 		m.workerWg.Wait()
-		if err := m.SaveStatsToFile(); err != nil {
-			log_helper.Warning(fmt.Sprintf("💾 Final save model stats failed: %v", err))
-		}
 	})
 }
 

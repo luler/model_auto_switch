@@ -3,6 +3,7 @@ package bin
 import (
 	"context"
 	"gin_base/app/appconfig"
+	"gin_base/app/controller/admin"
 	"gin_base/app/middleware"
 	"gin_base/app/service/upstream"
 	"gin_base/route"
@@ -52,7 +53,7 @@ func StartServer() {
 	route.InitRouter(engine)
 
 	// 初始化 OpenAI 代理
-	manager := initOpenAIProxy(engine)
+	adminCtrl := initOpenAIProxy(engine)
 
 	// 自定义端口
 	port := os.Getenv("PORT")
@@ -82,24 +83,24 @@ func StartServer() {
 
 	logrus.Info("Shutting down server...")
 
-	// 停止 Manager 的健康检查
-	if manager != nil {
-		manager.Stop()
-		logrus.Info("Manager stopped")
-	}
-
-	// 优雅关闭 HTTP 服务器
+	// 先优雅关闭 HTTP 服务器，等待在途请求完成后再落盘统计与秘钥使用时间
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		logrus.Errorf("Server forced to shutdown: %v", err)
 	}
 
+	// 停止后台持久化任务并停止当前生效的 Manager
+	if adminCtrl != nil {
+		adminCtrl.Stop()
+		logrus.Info("Manager & key usage persistence stopped")
+	}
+
 	logrus.Info("Server exited")
 }
 
 // initOpenAIProxy 初始化 OpenAI 代理服务
-func initOpenAIProxy(engine *gin.Engine) *upstream.Manager {
+func initOpenAIProxy(engine *gin.Engine) *admin.AdminController {
 	config := loadOpenAIProxyConfig()
 	if config == nil || len(config.Providers) == 0 {
 		logrus.Warn("OpenAI proxy not configured, skipping")
@@ -137,8 +138,8 @@ func initOpenAIProxy(engine *gin.Engine) *upstream.Manager {
 	}
 	manager.StartBackgroundWorkers()
 
-	// 初始化路由（忽略返回的 adminCtrl，因为它会在内部保持对 manager 的引用）
-	_ = route.InitOpenAIRouter(engine, manager, config.APIKeys, config.AdminKey, config.MaxRetries)
+	// 初始化路由并保留 adminCtrl 用于优雅关闭时刷盘和停止最新 Manager
+	adminCtrl := route.InitOpenAIRouter(engine, manager, config.APIKeys, config.AdminKey, config.MaxRetries)
 
 	logrus.Infof("OpenAI proxy initialized with %d providers (max_retries: %d)", len(config.Providers), config.MaxRetries)
 	for _, p := range config.Providers {
@@ -152,7 +153,7 @@ func initOpenAIProxy(engine *gin.Engine) *upstream.Manager {
 		}
 	}
 
-	return manager
+	return adminCtrl
 }
 
 // loadOpenAIProxyConfig 加载 OpenAI 代理配置

@@ -926,6 +926,22 @@
             color: #92400e;
         }
 
+        .key-last-used {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 500;
+            color: #64748b;
+            background: #f1f5f9;
+            border: 1px solid #e2e8f0;
+            white-space: nowrap;
+        }
+
+        .key-last-used.unused {
+            color: #94a3b8;
+        }
+
         .key-input-group {
             display: flex;
             gap: 8px;
@@ -1945,6 +1961,9 @@
                                 <span class="key-scope-badge" :class="keyItem.restrictModels ? 'limited' : 'all'">
                                     {{ keyItem.restrictModels ? ('限 ' + keyItem.allowed_models.length + ' 个模型') : '全部模型' }}
                                 </span>
+                                <span class="key-last-used" :class="{unused: !keyItem.last_used_at}">
+                                    最后使用: {{ formatLastUsed(keyItem.last_used_at) }}
+                                </span>
                             </div>
                             <div class="provider-actions">
                                 <button type="button" class="btn btn-sm"
@@ -2743,10 +2762,12 @@
                         const allowed = Array.isArray(item.allowed_models) ? item.allowed_models.slice() : [];
                         return {
                             key: item.key || '',
+                            savedKey: item.key || '',
                             name: item.name || '',
                             enabled: item.enabled !== false,
                             restrictModels: allowed.length > 0,
                             allowed_models: allowed,
+                            last_used_at: item.last_used_at || 0,
                             showKey: false,
                             modelSearch: '',
                             customModelInput: ''
@@ -2795,10 +2816,12 @@
                 const newIdx = this.apiKeys.length;
                 this.apiKeys.push({
                     key: this.generateRandomApiKey(),
+                    savedKey: '',
                     name: '',
                     enabled: true,
                     restrictModels: false,
                     allowed_models: [],
+                    last_used_at: 0,
                     showKey: true,
                     modelSearch: '',
                     customModelInput: ''
@@ -2832,6 +2855,12 @@
                     return;
                 }
                 this.copyTextWithFeedback(keyStr, '秘钥已复制');
+            },
+            formatLastUsed(unixSec) {
+                if (!unixSec) return '尚未使用';
+                const d = new Date(unixSec * 1000);
+                const pad = n => String(n).padStart(2, '0');
+                return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
             },
             filteredAvailableModels(keyItem) {
                 const kw = (keyItem.modelSearch || '').trim().toLowerCase();
@@ -2919,7 +2948,11 @@
                     // 同步规范化后的前端数据，保持当前查看状态
                     this.apiKeys.forEach((item, idx) => {
                         if (!payload[idx]) return;
+                        if (item.savedKey !== payload[idx].key) {
+                            item.last_used_at = 0;
+                        }
                         item.key = payload[idx].key;
+                        item.savedKey = payload[idx].key;
                         item.name = payload[idx].name;
                         item.enabled = payload[idx].enabled;
                         item.allowed_models = payload[idx].allowed_models.slice();

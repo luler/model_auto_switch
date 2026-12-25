@@ -2,10 +2,14 @@ package admin
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"gin_base/app/appconfig"
 	"gin_base/app/helper/log_helper"
+	"gin_base/app/helper/persist_helper"
 	"gin_base/app/helper/response_helper"
+	"gin_base/app/middleware"
 	"gin_base/app/service/upstream"
 	"os"
 	"path/filepath"
@@ -20,19 +24,30 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const defaultKeyUsagePersistPath = "runtime/api_key_usage.json"
+
+// apiKeyUsageFile 秘钥最后使用时间持久化文件结构（仅存密钥哈希，避免泄露明文）
+type apiKeyUsageFile struct {
+	UpdatedAt string           `json:"updated_at"`
+	Keys      map[string]int64 `json:"keys"`
+}
+
 // AdminController 管理后台控制器
 type AdminController struct {
 	manager          *upstream.Manager
-	apiKeyMap        atomic.Pointer[map[string]appconfig.APIKeyConfig] // 无锁只读索引快照，支持高并发热重载
+	apiKeyMap        atomic.Pointer[map[string]middleware.APIKeyEntry] // 无锁只读索引快照，支持高并发热重载
 	adminKey         string
 	configPath       string
+	flusher          *persist_helper.Flusher // 统一 10 秒周期持久化调度器（模型统计 + 秘钥使用时间等）
+	keyUsageTask     *persist_helper.Task    // 秘钥使用时间脏标记任务
 	maxRetries       int
 	detailLogEnabled atomic.Bool // 运行时开关：是否打印接口请求/响应 JSON 详情（默认关）
 	mu               sync.RWMutex
 	fileMu           sync.RWMutex // 保护配置文件读写，避免并发保存冲突
+	stopOnce         sync.Once
 }
 
-// NewAdminController 创建管理控制器
+// NewAdminController 创建管理控制器并启动统一周期持久化调度器
 func NewAdminController(manager *upstream.Manager, apiKeys []appconfig.APIKeyConfig, adminKey string, maxRetries int) *AdminController {
 	if maxRetries <= 0 {
 		maxRetries = 1
@@ -41,10 +56,63 @@ func NewAdminController(manager *upstream.Manager, apiKeys []appconfig.APIKeyCon
 		manager:    manager,
 		adminKey:   adminKey,
 		configPath: filepath.Join("app", "appconfig", "openai_proxy.yaml"),
+		flusher:    persist_helper.NewFlusher(persist_helper.DefaultFlushInterval),
 		maxRetries: maxRetries,
 	}
-	ctrl.SetAPIKeys(apiKeys)
+	// 统一注册到 10 秒周期持久化调度器，后续新增落盘项直接 Register 即可
+	ctrl.keyUsageTask = ctrl.flusher.Register("api_key_usage", false, ctrl.saveKeyUsageToFile)
+	ctrl.flusher.Register("model_stats", true, func() error {
+		if mgr := ctrl.GetManager(); mgr != nil {
+			return mgr.SaveStatsToFile()
+		}
+		return nil
+	})
+
+	ctrl.setAPIKeys(apiKeys, ctrl.loadKeyUsageFromFile())
+	ctrl.flusher.Start()
 	return ctrl
+}
+
+// Stop 优雅停止当前 Manager 与统一持久化调度器（执行全部已注册任务的最终兜底落盘）
+func (c *AdminController) Stop() {
+	c.stopOnce.Do(func() {
+		if mgr := c.GetManager(); mgr != nil {
+			mgr.Stop()
+		}
+		c.flusher.Stop()
+	})
+}
+
+func hashAPIKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *AdminController) loadKeyUsageFromFile() map[string]int64 {
+	var snapshot apiKeyUsageFile
+	if _, err := persist_helper.LoadJSONFile(defaultKeyUsagePersistPath, &snapshot); err != nil {
+		log_helper.Warning(fmt.Sprintf("💾 Load api key usage failed: %v", err))
+		return nil
+	}
+	return snapshot.Keys
+}
+
+func (c *AdminController) saveKeyUsageToFile() error {
+	keyMap := c.APIKeySnapshot()
+	records := make(map[string]int64, len(keyMap))
+	for rawKey, entry := range keyMap {
+		if entry.LastUsed == nil {
+			continue
+		}
+		if ts := entry.LastUsed.Load(); ts > 0 {
+			records[hashAPIKey(rawKey)] = ts
+		}
+	}
+
+	return persist_helper.SaveJSONFileAtomic(defaultKeyUsagePersistPath, apiKeyUsageFile{
+		UpdatedAt: time.Now().Format(time.RFC3339),
+		Keys:      records,
+	})
 }
 
 // SetManager 设置 Manager（用于热重载）
@@ -78,9 +146,18 @@ func (c *AdminController) GetMaxRetries() int {
 	return c.maxRetries
 }
 
-// SetAPIKeys 设置 API Keys（用于热重载，原子替换只读查找索引）
+// SetAPIKeys 设置 API Keys（用于热重载，原子替换只读查找索引并保留已有密钥的最后使用时间）
 func (c *AdminController) SetAPIKeys(apiKeys []appconfig.APIKeyConfig) {
-	keyMap := make(map[string]appconfig.APIKeyConfig, len(apiKeys))
+	c.setAPIKeys(apiKeys, nil)
+}
+
+func (c *AdminController) setAPIKeys(apiKeys []appconfig.APIKeyConfig, initialUsage map[string]int64) {
+	c.mu.Lock()
+	oldMap := c.APIKeySnapshot()
+	keyMap := make(map[string]middleware.APIKeyEntry, len(apiKeys))
+	removed := false
+	restoredCount := 0
+
 	for _, k := range apiKeys {
 		item := k
 		if k.Enabled != nil {
@@ -91,17 +168,57 @@ func (c *AdminController) SetAPIKeys(apiKeys []appconfig.APIKeyConfig) {
 		if item.Key == "" {
 			continue
 		}
-		keyMap[item.Key] = item
+
+		// 复用已有密钥的原子时间戳指针，热重载期间不丢失并发写入
+		var lastUsed *atomic.Int64
+		if oldEntry, exists := oldMap[item.Key]; exists && oldEntry.LastUsed != nil {
+			lastUsed = oldEntry.LastUsed
+		} else {
+			lastUsed = &atomic.Int64{}
+			if len(initialUsage) > 0 {
+				if ts, ok := initialUsage[hashAPIKey(item.Key)]; ok && ts > 0 {
+					lastUsed.Store(ts)
+					restoredCount++
+				}
+			}
+		}
+
+		keyMap[item.Key] = middleware.APIKeyEntry{
+			Config:   item,
+			LastUsed: lastUsed,
+		}
 	}
+
+	for oldKey := range oldMap {
+		if _, stillExists := keyMap[oldKey]; !stillExists {
+			removed = true
+			break
+		}
+	}
+	// 启动恢复时若持久化文件中存在已从 YAML 移除的旧 key，同样标记清理
+	if len(initialUsage) > restoredCount {
+		removed = true
+	}
+
 	c.apiKeyMap.Store(&keyMap)
+	c.mu.Unlock()
+
+	if removed {
+		c.MarkKeyUsageDirty()
+	}
 }
 
 // APIKeySnapshot 无锁获取当前只读 API Key 索引快照（调用方不可修改）
-func (c *AdminController) APIKeySnapshot() map[string]appconfig.APIKeyConfig {
+func (c *AdminController) APIKeySnapshot() map[string]middleware.APIKeyEntry {
 	if p := c.apiKeyMap.Load(); p != nil {
 		return *p
 	}
 	return nil
+}
+
+// MarkKeyUsageDirty 标记秘钥使用时间有更新，等待统一调度器周期刷盘
+func (c *AdminController) MarkKeyUsageDirty() {
+	c.keyUsageTask.MarkDirty()
 }
 
 // SetAdminKey 设置管理密钥（用于热重载）
@@ -264,6 +381,7 @@ type APIKeyItemDTO struct {
 	Name          string   `json:"name"`
 	Enabled       bool     `json:"enabled"`
 	AllowedModels []string `json:"allowed_models"`
+	LastUsedAt    int64    `json:"last_used_at,omitempty"`
 }
 
 // APIKeysResponse 密钥配置响应
@@ -291,6 +409,7 @@ func (c *AdminController) GetAPIKeysConfig(ctx *gin.Context) {
 		return
 	}
 
+	keyMap := c.APIKeySnapshot()
 	items := make([]APIKeyItemDTO, 0, len(config.APIKeys))
 	for _, k := range config.APIKeys {
 		k.Normalize()
@@ -298,11 +417,16 @@ func (c *AdminController) GetAPIKeysConfig(ctx *gin.Context) {
 		if allowed == nil {
 			allowed = []string{}
 		}
+		var lastUsedAt int64
+		if entry, exists := keyMap[k.Key]; exists && entry.LastUsed != nil {
+			lastUsedAt = entry.LastUsed.Load()
+		}
 		items = append(items, APIKeyItemDTO{
 			Key:           k.Key,
 			Name:          k.Name,
 			Enabled:       k.IsEnabled(),
 			AllowedModels: allowed,
+			LastUsedAt:    lastUsedAt,
 		})
 	}
 
