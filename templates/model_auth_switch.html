@@ -2723,13 +2723,11 @@
             switchToApiKeys() {
                 this.activeTab = 'keys';
                 this.healthSort = {field: '', order: ''};
-                // 若存在未保存编辑，仅刷新可选模型列表而不覆盖当前编辑内容
-                this.fetchApiKeys(this.hasUnsavedKeys);
+                this.keysSaveError = '';
+                this.fetchApiKeys();
             },
-            async fetchApiKeys(preserveEdits = false) {
-                if (!preserveEdits) {
-                    this.keysLoading = true;
-                }
+            async fetchApiKeys() {
+                this.keysLoading = true;
                 try {
                     const res = await axios.get('/api/admin/api-keys', {
                         headers: {'X-API-Key': this.authCode}
@@ -2738,27 +2736,23 @@
                         throw new Error(res.data.message || '获取失败');
                     }
                     const data = res.data.data || {};
-                    const available = (data.available_models || []).slice().sort((a, b) =>
+                    this.availableModels = (data.available_models || []).slice().sort((a, b) =>
                         a.localeCompare(b, undefined, {numeric: true, sensitivity: 'base'})
                     );
-                    this.availableModels = available;
-
-                    if (!preserveEdits || !this.keysSnapshot) {
-                        this.apiKeys = (data.api_keys || []).map(item => {
-                            const allowed = Array.isArray(item.allowed_models) ? item.allowed_models.slice() : [];
-                            return {
-                                key: item.key || '',
-                                name: item.name || '',
-                                enabled: item.enabled !== false,
-                                restrictModels: allowed.length > 0,
-                                allowed_models: allowed,
-                                showKey: false,
-                                modelSearch: '',
-                                customModelInput: ''
-                            };
-                        });
-                        this.keysSnapshot = this.currentKeysSnapshot();
-                    }
+                    this.apiKeys = (data.api_keys || []).map(item => {
+                        const allowed = Array.isArray(item.allowed_models) ? item.allowed_models.slice() : [];
+                        return {
+                            key: item.key || '',
+                            name: item.name || '',
+                            enabled: item.enabled !== false,
+                            restrictModels: allowed.length > 0,
+                            allowed_models: allowed,
+                            showKey: false,
+                            modelSearch: '',
+                            customModelInput: ''
+                        };
+                    });
+                    this.keysSnapshot = this.currentKeysSnapshot();
                 } catch (e) {
                     console.error('获取秘钥配置失败:', e);
                 } finally {
@@ -3074,7 +3068,7 @@
                 return this.activeTab === 'providers' && !!this.configSnapshot && this.currentConfigSnapshot() !== this.configSnapshot;
             },
             hasUnsavedKeys() {
-                return !!this.keysSnapshot && this.currentKeysSnapshot() !== this.keysSnapshot;
+                return this.activeTab === 'keys' && !!this.keysSnapshot && this.currentKeysSnapshot() !== this.keysSnapshot;
             },
             availableModelSet() {
                 return new Set(this.availableModels);
