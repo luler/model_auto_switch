@@ -11,7 +11,7 @@
 - **故障转移**：请求失败时自动尝试其他可用供应商/模型
 - **健康检查**：自动检测不健康的供应商并在恢复后重新启用
 - **参数过滤**：可过滤上游不支持的请求参数
-- **多 API Key**：支持配置多个对外 API Key
+- **多 API Key 与模型权限控制**：支持配置多个对外 API Key，可在管理后台热更新并按秘钥限制可访问的模型列表
 
 ## 快速开始
 
@@ -22,10 +22,15 @@
 ```yaml
 # OpenAI 代理配置
 
-# 对外提供的 API Keys（客户端使用这些 key 访问本服务）
+# 对外提供的 API Keys（客户端使用这些 key 访问本服务，兼容纯字符串和对象格式）
 api_keys:
   - "sk-your-custom-api-key"
-  # - "sk-another-key"
+  # 对象格式支持标识名称（唯一、仅限 [\w-_]，会显示在请求日志中）、启停状态及模型访问白名单（allowed_models 为空表示不限制，支持 * 通配符）
+  # - key: "sk-another-key"
+  #   name: "aiprosof"
+  #   enabled: true
+  #   allowed_models:
+  #     - "gpt-5"
 
 # 管理后台登录密钥（独立于 api_keys，避免暴露客户端密钥）
 admin_key: "your-admin-key"
@@ -90,7 +95,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 | 字段                    | 类型       | 默认值 | 说明                                |
 |-----------------------|----------|-----|-----------------------------------|
-| `api_keys`            | []string | -   | 对外提供的 API Keys（客户端使用这些 key 访问本服务） |
+| `api_keys`            | []string / []object | -   | 对外提供的 API Keys（兼容纯字符串或对象 `{key, name, enabled, allowed_models}`；支持在管理后台热配置并限制可访问模型） |
 | `max_retries`         | int      | 1   | 单次请求最大尝试次数（1=不重试，>1=启用故障转移）       |
 | `max_failures`              | int      | 3    | 模型连续失败多少次后标记为不健康，可被单个模型配置覆盖                    |
 | `recovery_interval`         | int      | 30   | 不健康模型的恢复检查基础间隔（秒）                              |

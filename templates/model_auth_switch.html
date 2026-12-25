@@ -847,8 +847,283 @@
         }
 
         .providers-tab,
-        .health-tab {
+        .health-tab,
+        .keys-tab {
             padding-bottom: 96px;
+        }
+
+        .keys-notice {
+            padding: 12px 16px;
+            border-radius: 10px;
+            background: #eef2ff;
+            border: 1px solid #c7d2fe;
+            color: #3730a3;
+            font-size: 13px;
+            line-height: 1.6;
+            margin-bottom: 20px;
+        }
+
+        .keys-notice.warning {
+            background: #fffbeb;
+            border-color: #fde68a;
+            color: #92400e;
+        }
+
+        .key-card {
+            background: #f8f9fa;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 20px;
+            border: 2px solid #e0e0e0;
+            transition: border-color 0.2s, opacity 0.2s;
+        }
+
+        .key-card.disabled {
+            background: #f3f4f6;
+            border-color: #d1d5db;
+            opacity: 0.85;
+        }
+
+        .key-card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 16px;
+            flex-wrap: wrap;
+        }
+
+        .key-title-group {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            min-width: 0;
+        }
+
+        .key-title-group h3 {
+            color: #333;
+            font-size: 17px;
+            word-break: break-all;
+        }
+
+        .key-scope-badge {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .key-scope-badge.all {
+            background: #e0e7ff;
+            color: #4338ca;
+        }
+
+        .key-scope-badge.limited {
+            background: #fef3c7;
+            color: #92400e;
+        }
+
+        .key-input-group {
+            display: flex;
+            gap: 8px;
+            align-items: stretch;
+        }
+
+        .key-input-group input {
+            flex: 1;
+            min-width: 0;
+            font-family: 'Consolas', 'Monaco', monospace;
+        }
+
+        .model-access-section {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+            padding: 16px;
+            margin-top: 8px;
+        }
+
+        .model-access-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .model-access-title {
+            font-weight: 600;
+            color: #333;
+            font-size: 14px;
+        }
+
+        .mode-switch {
+            display: inline-flex;
+            background: #f1f5f9;
+            padding: 3px;
+            border-radius: 8px;
+            gap: 4px;
+        }
+
+        .mode-btn {
+            border: none;
+            background: transparent;
+            color: #64748b;
+            padding: 6px 14px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            white-space: nowrap;
+        }
+
+        .mode-btn.active {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: #fff;
+            box-shadow: 0 2px 6px rgba(102, 126, 234, 0.3);
+        }
+
+        .model-picker-body {
+            margin-top: 14px;
+            padding-top: 14px;
+            border-top: 1px solid #f1f5f9;
+        }
+
+        .model-picker-toolbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 12px;
+            flex-wrap: wrap;
+        }
+
+        .model-search-input {
+            flex: 1;
+            min-width: 180px;
+            max-width: 300px;
+            padding: 7px 12px;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            font-size: 13px;
+        }
+
+        .model-search-input:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+
+        .model-picker-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .model-chips-grid {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+
+        .model-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 12px;
+            border-radius: 8px;
+            border: 1px solid #cbd5e1;
+            background: #f8fafc;
+            color: #475569;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.15s;
+            user-select: none;
+        }
+
+        .model-chip:hover {
+            border-color: #818cf8;
+            background: #eef2ff;
+        }
+
+        .model-chip.selected {
+            border-color: #667eea;
+            background: #eef2ff;
+            color: #4338ca;
+            font-weight: 600;
+        }
+
+        .model-chip.custom {
+            border-style: dashed;
+            border-color: #f59e0b;
+            background: #fffbeb;
+            color: #92400e;
+        }
+
+        .model-chip-check {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border: 1px solid #cbd5e1;
+            background: #fff;
+            font-size: 11px;
+            line-height: 1;
+        }
+
+        .model-chip.selected .model-chip-check {
+            border-color: #667eea;
+            background: #667eea;
+            color: #fff;
+        }
+
+        .model-chip-remove {
+            font-weight: 700;
+            margin-left: 2px;
+            opacity: 0.75;
+        }
+
+        .model-chip-remove:hover {
+            opacity: 1;
+        }
+
+        .custom-models-block {
+            margin-top: 8px;
+            margin-bottom: 12px;
+        }
+
+        .custom-models-label {
+            font-size: 12px;
+            color: #64748b;
+            margin-bottom: 6px;
+        }
+
+        .custom-model-add {
+            display: flex;
+            gap: 8px;
+            margin-top: 10px;
+        }
+
+        .custom-model-add input {
+            flex: 1;
+            min-width: 0;
+            padding: 8px 12px;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            font-size: 13px;
+        }
+
+        .custom-model-add input:focus {
+            outline: none;
+            border-color: #667eea;
         }
 
         .modal {
@@ -951,8 +1226,8 @@
 
             .tab-btn {
                 flex: 1 1 0;
-                padding: 10px 4px;
-                font-size: 13px;
+                padding: 9px 4px;
+                font-size: 12px;
                 text-align: center;
                 white-space: nowrap;
             }
@@ -1229,8 +1504,36 @@
             }
 
             .providers-tab,
-            .health-tab {
+            .health-tab,
+            .keys-tab {
                 padding-bottom: 100px;
+            }
+
+            .key-card {
+                padding: 14px 10px;
+                margin-bottom: 16px;
+                border-radius: 10px;
+            }
+
+            .key-input-group {
+                flex-wrap: wrap;
+            }
+
+            .key-input-group input {
+                flex: 1 1 100%;
+            }
+
+            .model-access-section {
+                padding: 12px;
+            }
+
+            .model-search-input {
+                max-width: 100%;
+                width: 100%;
+            }
+
+            .custom-model-add {
+                flex-direction: column;
             }
 
             .back-to-top {
@@ -1266,7 +1569,7 @@
     <div class="container">
         <div class="header">
             <h1>模型代理管理</h1>
-            <p>管理供应商配置和查看模型健康状态</p>
+            <p>管理供应商配置、秘钥权限和查看模型健康状态</p>
             <button class="btn-logout" v-if="isAuthed" @click="logout">退出</button>
         </div>
 
@@ -1287,6 +1590,9 @@
                 </button>
                 <button class="tab-btn" :class="{active: activeTab === 'providers'}" @click="switchToProviders">
                     供应商管理
+                </button>
+                <button class="tab-btn" :class="{active: activeTab === 'keys'}" @click="switchToApiKeys">
+                    秘钥配置
                 </button>
                 <button class="tab-btn" :class="{active: activeTab === 'logs'}" @click="switchToLogs">
                     实时日志
@@ -1608,6 +1914,171 @@
                 </div>
             </div>
 
+            <!-- 秘钥配置Tab -->
+            <div v-show="activeTab === 'keys'" class="keys-tab">
+                <div class="toolbar">
+                    <h3>秘钥配置</h3>
+                </div>
+
+                <div class="keys-notice" :class="{warning: !keysLoading && apiKeys.length === 0}">
+                    <template v-if="!keysLoading && apiKeys.length === 0">
+                        当前未配置任何对外 API 秘钥，<code>/v1/*</code> 接口将不启用鉴权校验。点击下方「+ 添加秘钥」开启鉴权。
+                    </template>
+                    <template v-else>
+                        管理对外提供的 API Keys，每个秘钥均可独立启用/禁用，并限制可访问的模型列表（同时对 <code>/v1/models</code>、<code>/v1/chat/completions</code> 与图片接口生效），保存后立即热生效。
+                    </template>
+                </div>
+
+                <p class="success-msg" v-if="keysSaveSuccess">{{ keysSaveSuccess }}</p>
+                <p class="error-msg" v-if="keysSaveError">{{ keysSaveError }}</p>
+
+                <div class="loading" v-if="keysLoading">加载中</div>
+                <div v-else>
+                    <div class="key-card" :class="{disabled: !keyItem.enabled}"
+                         v-for="(keyItem, kIdx) in apiKeys" :key="kIdx" :data-key-index="kIdx">
+                        <div class="key-card-header">
+                            <div class="key-title-group">
+                                <h3>{{ keyItem.name || ('秘钥 #' + (kIdx + 1)) }}</h3>
+                                <span class="status-badge" :class="keyItem.enabled ? 'status-healthy' : 'status-unhealthy'">
+                                    {{ keyItem.enabled ? '已启用' : '已禁用' }}
+                                </span>
+                                <span class="key-scope-badge" :class="keyItem.restrictModels ? 'limited' : 'all'">
+                                    {{ keyItem.restrictModels ? ('限 ' + keyItem.allowed_models.length + ' 个模型') : '全部模型' }}
+                                </span>
+                            </div>
+                            <div class="provider-actions">
+                                <button type="button" class="btn btn-sm"
+                                        :class="keyItem.enabled ? 'btn-secondary' : 'btn-success'"
+                                        @click="keyItem.enabled = !keyItem.enabled">
+                                    {{ keyItem.enabled ? '禁用' : '启用' }}
+                                </button>
+                                <button type="button" class="btn btn-danger btn-sm" @click="removeApiKey(kIdx)" :disabled="keysSaving">
+                                    删除
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label>标识名称 <span style="color: #dc3545;">*</span></label>
+                                <input type="text" class="key-name-input" v-model="keyItem.name"
+                                       placeholder="必填且唯一，仅支持字母/数字/_/-，如: aiprosof">
+                            </div>
+                            <div class="form-group" style="flex: 2;">
+                                <label>API 秘钥</label>
+                                <div class="key-input-group">
+                                    <input :type="keyItem.showKey ? 'text' : 'password'" v-model="keyItem.key"
+                                           placeholder="sk-...">
+                                    <button type="button" class="btn btn-secondary btn-sm"
+                                            @click="keyItem.showKey = !keyItem.showKey">
+                                        {{ keyItem.showKey ? '隐藏' : '查看' }}
+                                    </button>
+                                    <button type="button" class="btn btn-secondary btn-sm"
+                                            @click="copyApiKey(keyItem.key)">
+                                        复制
+                                    </button>
+                                    <button type="button" class="btn btn-primary btn-sm"
+                                            @click="regenerateApiKey(kIdx)">
+                                        随机生成
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="model-access-section">
+                            <div class="model-access-header">
+                                <span class="model-access-title">模型访问权限</span>
+                                <div class="mode-switch">
+                                    <button type="button" class="mode-btn" :class="{active: !keyItem.restrictModels}"
+                                            @click="keyItem.restrictModels = false">
+                                        全部模型（不限制）
+                                    </button>
+                                    <button type="button" class="mode-btn" :class="{active: keyItem.restrictModels}"
+                                            @click="keyItem.restrictModels = true">
+                                        指定模型
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="model-picker-body" v-if="keyItem.restrictModels">
+                                <div class="model-picker-toolbar">
+                                    <input type="text" class="model-search-input" v-model="keyItem.modelSearch"
+                                           placeholder="搜索已配置的模型...">
+                                    <div class="model-picker-actions">
+                                        <span class="model-list-count">
+                                            已选 {{ keyItem.allowed_models.length }} 个
+                                        </span>
+                                        <button type="button" class="btn btn-secondary btn-xs"
+                                                @click="selectAllFilteredModels(keyItem)"
+                                                :disabled="filteredAvailableModels(keyItem).length === 0">
+                                            全选
+                                        </button>
+                                        <button type="button" class="btn btn-secondary btn-xs"
+                                                @click="keyItem.allowed_models = []"
+                                                :disabled="!keyItem.allowed_models.length">
+                                            清空
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div v-if="availableModels.length === 0" class="model-empty-hint">
+                                    暂无已配置的供应商模型，可先在「供应商管理」中添加模型，或在下方手动输入模型名
+                                </div>
+                                <div v-else-if="filteredAvailableModels(keyItem).length === 0" class="model-empty-hint">
+                                    未找到匹配「{{ keyItem.modelSearch }}」的模型
+                                </div>
+                                <div v-else class="model-chips-grid">
+                                    <button type="button" class="model-chip"
+                                            v-for="modelName in filteredAvailableModels(keyItem)"
+                                            :key="modelName"
+                                            :class="{selected: keyItem.allowed_models.includes(modelName)}"
+                                            @click="toggleModelAccess(keyItem, modelName)">
+                                        <span class="model-chip-check">{{ keyItem.allowed_models.includes(modelName) ? '✓' : '' }}</span>
+                                        <span>{{ modelName }}</span>
+                                    </button>
+                                </div>
+
+                                <!-- 自定义/通配符/已移除的模型规则 -->
+                                <div class="custom-models-block" v-if="extraAllowedModels(keyItem).length > 0">
+                                    <div class="custom-models-label">自定义 / 未在当前供应商列表中的模型规则（点击移除）：</div>
+                                    <div class="model-chips-grid">
+                                        <button type="button" class="model-chip custom selected"
+                                                v-for="extraModel in extraAllowedModels(keyItem)"
+                                                :key="extraModel"
+                                                @click="toggleModelAccess(keyItem, extraModel)">
+                                            <span>{{ extraModel }}</span>
+                                            <span class="model-chip-remove">&times;</span>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div class="custom-model-add">
+                                    <input type="text" v-model="keyItem.customModelInput"
+                                           placeholder="手动添加模型名或通配符（支持逗号分隔，如: gpt-4*, claude-3-5-sonnet）"
+                                           @keyup.enter="addCustomModels(keyItem)">
+                                    <button type="button" class="btn btn-secondary btn-sm"
+                                            @click="addCustomModels(keyItem)">
+                                        + 添加规则
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div v-if="apiKeys.length === 0" class="empty">
+                        <p>暂无秘钥配置，点击下方「+ 添加秘钥」创建</p>
+                    </div>
+                </div>
+
+                <div class="floating-actions">
+                    <button class="btn btn-primary" @click="addApiKey" :disabled="keysSaving">+ 添加秘钥</button>
+                    <button class="btn btn-success" @click="saveApiKeys" :disabled="keysSaving">
+                        {{ keysSaving ? '保存中...' : '保存秘钥配置' }}
+                        <span v-if="hasUnsavedKeys" class="unsaved-dot"></span>
+                    </button>
+                </div>
+            </div>
+
             <!-- 实时日志Tab -->
             <div v-show="activeTab === 'logs'">
                 <div class="toolbar">
@@ -1639,11 +2110,12 @@
                                                     :title="segment.type === 'json' ? '双击复制 JSON' : ''"
                                                     @dblclick="copyLogSegment(segment, $event)">{{ segment.text }}</span><span v-if="!logSegments.length">暂无日志</span></pre>
                 </div>
-                <div v-if="logsCopyFeedback" class="log-copy-feedback" role="status" aria-live="polite">
-                    {{ logsCopyFeedback }}
-                </div>
             </div>
         </div>
+    </div>
+
+    <div v-if="logsCopyFeedback" class="log-copy-feedback" role="status" aria-live="polite">
+        {{ logsCopyFeedback }}
     </div>
 
     <!-- 添加供应商弹窗 -->
@@ -1721,6 +2193,16 @@
                     api_key: ''
                 },
 
+                // 秘钥配置
+                keysLoading: false,
+                apiKeys: [],
+                availableModels: [],
+                keysSaving: false,
+                keysSaveSuccess: '',
+                keysSaveSuccessTimer: null,
+                keysSaveError: '',
+                keysSnapshot: '',
+
                 // 日志
                 logsLoading: false,
                 logsContent: '',
@@ -1756,6 +2238,9 @@
             if (this.logsCopyFeedbackTimer) {
                 clearTimeout(this.logsCopyFeedbackTimer);
             }
+            if (this.keysSaveSuccessTimer) {
+                clearTimeout(this.keysSaveSuccessTimer);
+            }
         },
         methods: {
             handleScroll() {
@@ -1781,6 +2266,7 @@
                     localStorage.setItem('model_auth_key', this.authCode);
                     this.fetchHealth();
                     this.fetchConfig();
+                    this.fetchApiKeys();
                 } catch (e) {
                     this.authError = e.response?.data?.message || e.message || '验证失败';
                     this.isAuthed = false;
@@ -1791,6 +2277,11 @@
                 this.isAuthed = false;
                 this.providers = [];
                 this.healthData = [];
+                this.apiKeys = [];
+                this.availableModels = [];
+                this.keysSnapshot = '';
+                this.keysSaveSuccess = '';
+                this.keysSaveError = '';
                 localStorage.removeItem('model_auth_key');
             },
             async fetchHealth() {
@@ -2115,13 +2606,13 @@
                 }
                 event.preventDefault();
                 event.stopPropagation();
-                this.copyLogJson(segment.text);
+                this.copyTextWithFeedback(segment.text, 'JSON 已复制');
             },
-            async copyLogJson(rawJSON) {
+            async copyTextWithFeedback(text, successMsg) {
                 let copied = false;
                 if (navigator.clipboard && window.isSecureContext) {
                     try {
-                        await navigator.clipboard.writeText(rawJSON);
+                        await navigator.clipboard.writeText(text);
                         copied = true;
                     } catch (e) {
                         // 权限被拒绝时使用兼容方式复制
@@ -2129,9 +2620,9 @@
                 }
 
                 if (!copied) {
-                    copied = this.copyTextFallback(rawJSON);
+                    copied = this.copyTextFallback(text);
                 }
-                this.showLogsCopyFeedback(copied ? 'JSON 已复制' : '复制失败，请手动选择复制');
+                this.showLogsCopyFeedback(copied ? successMsg : '复制失败，请手动选择复制');
             },
             copyTextFallback(text) {
                 const textarea = document.createElement('textarea');
@@ -2228,6 +2719,234 @@
                 this.activeTab = 'providers';
                 this.healthSort = {field: '', order: ''};
                 this.fetchConfig();
+            },
+            switchToApiKeys() {
+                this.activeTab = 'keys';
+                this.healthSort = {field: '', order: ''};
+                // 若存在未保存编辑，仅刷新可选模型列表而不覆盖当前编辑内容
+                this.fetchApiKeys(this.hasUnsavedKeys);
+            },
+            async fetchApiKeys(preserveEdits = false) {
+                if (!preserveEdits) {
+                    this.keysLoading = true;
+                }
+                try {
+                    const res = await axios.get('/api/admin/api-keys', {
+                        headers: {'X-API-Key': this.authCode}
+                    });
+                    if (res.data.code !== 200) {
+                        throw new Error(res.data.message || '获取失败');
+                    }
+                    const data = res.data.data || {};
+                    const available = (data.available_models || []).slice().sort((a, b) =>
+                        a.localeCompare(b, undefined, {numeric: true, sensitivity: 'base'})
+                    );
+                    this.availableModels = available;
+
+                    if (!preserveEdits || !this.keysSnapshot) {
+                        this.apiKeys = (data.api_keys || []).map(item => {
+                            const allowed = Array.isArray(item.allowed_models) ? item.allowed_models.slice() : [];
+                            return {
+                                key: item.key || '',
+                                name: item.name || '',
+                                enabled: item.enabled !== false,
+                                restrictModels: allowed.length > 0,
+                                allowed_models: allowed,
+                                showKey: false,
+                                modelSearch: '',
+                                customModelInput: ''
+                            };
+                        });
+                        this.keysSnapshot = this.currentKeysSnapshot();
+                    }
+                } catch (e) {
+                    console.error('获取秘钥配置失败:', e);
+                } finally {
+                    this.keysLoading = false;
+                }
+            },
+            currentKeysSnapshot() {
+                const normalized = this.apiKeys.map(k => ({
+                    key: (k.key || '').trim(),
+                    name: (k.name || '').trim(),
+                    enabled: !!k.enabled,
+                    restrictModels: !!k.restrictModels,
+                    allowed_models: k.restrictModels
+                        ? Array.from(new Set((k.allowed_models || []).map(m => m.trim()).filter(Boolean))).sort()
+                        : []
+                }));
+                return JSON.stringify(normalized);
+            },
+            generateRandomApiKey() {
+                const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+                const len = 48;
+                let result = 'sk-';
+                if (window.crypto && window.crypto.getRandomValues) {
+                    const maxValid = 256 - (256 % chars.length);
+                    const bytes = new Uint8Array(64);
+                    while (result.length < len + 3) {
+                        window.crypto.getRandomValues(bytes);
+                        for (let i = 0; i < bytes.length && result.length < len + 3; i++) {
+                            if (bytes[i] < maxValid) result += chars[bytes[i] % chars.length];
+                        }
+                    }
+                } else {
+                    for (let i = 0; i < len; i++) {
+                        result += chars[Math.floor(Math.random() * chars.length)];
+                    }
+                }
+                return result;
+            },
+            addApiKey() {
+                const newIdx = this.apiKeys.length;
+                this.apiKeys.push({
+                    key: this.generateRandomApiKey(),
+                    name: '',
+                    enabled: true,
+                    restrictModels: false,
+                    allowed_models: [],
+                    showKey: true,
+                    modelSearch: '',
+                    customModelInput: ''
+                });
+                this.$nextTick(() => {
+                    const card = document.querySelector(`.key-card[data-key-index="${newIdx}"]`);
+                    if (card) {
+                        card.scrollIntoView({behavior: 'smooth', block: 'center'});
+                        const nameInput = card.querySelector('.key-name-input');
+                        if (nameInput) nameInput.focus();
+                    }
+                });
+            },
+            regenerateApiKey(idx) {
+                const item = this.apiKeys[idx];
+                if (!item) return;
+                if (item.key && !confirm('确定要重新生成该秘钥吗？保存后旧秘钥将立即失效。')) {
+                    return;
+                }
+                item.key = this.generateRandomApiKey();
+                item.showKey = true;
+            },
+            removeApiKey(idx) {
+                if (confirm('确定要删除这个秘钥吗？')) {
+                    this.apiKeys.splice(idx, 1);
+                }
+            },
+            copyApiKey(keyStr) {
+                if (!keyStr) {
+                    this.showLogsCopyFeedback('秘钥为空，无法复制');
+                    return;
+                }
+                this.copyTextWithFeedback(keyStr, '秘钥已复制');
+            },
+            filteredAvailableModels(keyItem) {
+                const kw = (keyItem.modelSearch || '').trim().toLowerCase();
+                return kw ? this.availableModels.filter(m => m.toLowerCase().includes(kw)) : this.availableModels;
+            },
+            extraAllowedModels(keyItem) {
+                return keyItem.allowed_models.filter(m => !this.availableModelSet.has(m));
+            },
+            toggleModelAccess(keyItem, modelName) {
+                const idx = keyItem.allowed_models.indexOf(modelName);
+                if (idx >= 0) {
+                    keyItem.allowed_models.splice(idx, 1);
+                } else {
+                    keyItem.allowed_models.push(modelName);
+                }
+            },
+            selectAllFilteredModels(keyItem) {
+                const set = new Set(keyItem.allowed_models);
+                this.filteredAvailableModels(keyItem).forEach(m => set.add(m));
+                keyItem.allowed_models = Array.from(set);
+            },
+            addCustomModels(keyItem) {
+                const raw = (keyItem.customModelInput || '').trim();
+                if (!raw) return;
+                const set = new Set(keyItem.allowed_models);
+                raw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean).forEach(m => set.add(m));
+                keyItem.allowed_models = Array.from(set);
+                keyItem.customModelInput = '';
+            },
+            async saveApiKeys() {
+                this.keysSaving = true;
+                this.keysSaveSuccess = '';
+                this.keysSaveError = '';
+                try {
+                    const seenKeys = new Set();
+                    const seenNames = new Set();
+                    const namePattern = /^[A-Za-z0-9_-]+$/;
+                    const payload = [];
+                    for (let i = 0; i < this.apiKeys.length; i++) {
+                        const item = this.apiKeys[i];
+                        const trimmedName = (item.name || '').trim();
+                        const trimmedKey = (item.key || '').trim();
+                        if (!trimmedName) {
+                            throw new Error(`第 ${i + 1} 个秘钥的标识名称不能为空`);
+                        }
+                        if (!namePattern.test(trimmedName)) {
+                            throw new Error(`第 ${i + 1} 个秘钥的标识名称「${trimmedName}」格式无效，仅允许字母、数字、下划线(_)和连字符(-)`);
+                        }
+                        if (seenNames.has(trimmedName)) {
+                            throw new Error(`标识名称「${trimmedName}」存在重复，请检查`);
+                        }
+                        if (!trimmedKey) {
+                            throw new Error(`秘钥「${trimmedName}」的值不能为空`);
+                        }
+                        if (seenKeys.has(trimmedKey)) {
+                            throw new Error(`秘钥「${trimmedName}」存在重复的 API 秘钥，请检查`);
+                        }
+                        seenNames.add(trimmedName);
+                        seenKeys.add(trimmedKey);
+
+                        const allowed = item.restrictModels
+                            ? Array.from(new Set((item.allowed_models || []).map(m => m.trim()).filter(Boolean)))
+                            : [];
+                        if (item.restrictModels && allowed.length === 0) {
+                            throw new Error(`秘钥「${trimmedName}」已选择指定模型，请至少选择一个允许访问的模型（或切换为全部模型）`);
+                        }
+
+                        payload.push({
+                            key: trimmedKey,
+                            name: trimmedName,
+                            enabled: !!item.enabled,
+                            allowed_models: allowed
+                        });
+                    }
+
+                    const res = await axios.post('/api/admin/api-keys', {
+                        api_keys: payload
+                    }, {
+                        headers: {'X-API-Key': this.authCode}
+                    });
+                    if (res.data.code !== 200) {
+                        throw new Error(res.data.message || '保存失败');
+                    }
+
+                    // 同步规范化后的前端数据，保持当前查看状态
+                    this.apiKeys.forEach((item, idx) => {
+                        if (!payload[idx]) return;
+                        item.key = payload[idx].key;
+                        item.name = payload[idx].name;
+                        item.enabled = payload[idx].enabled;
+                        item.allowed_models = payload[idx].allowed_models.slice();
+                        item.restrictModels = payload[idx].allowed_models.length > 0;
+                    });
+                    this.keysSnapshot = this.currentKeysSnapshot();
+
+                    this.keysSaveSuccess = '秘钥配置保存成功，已立即热生效！';
+                    if (this.keysSaveSuccessTimer) {
+                        clearTimeout(this.keysSaveSuccessTimer);
+                    }
+                    this.keysSaveSuccessTimer = setTimeout(() => {
+                        this.keysSaveSuccess = '';
+                        this.keysSaveSuccessTimer = null;
+                    }, 3000);
+                } catch (e) {
+                    this.keysSaveError = e.response?.data?.message || e.message || '保存失败';
+                    alert(this.keysSaveError);
+                } finally {
+                    this.keysSaving = false;
+                }
             },
             async clearLogs() {
                 if (!confirm('确定要清空日志文件吗？')) {
@@ -2353,6 +3072,12 @@
         computed: {
             hasUnsavedConfig() {
                 return this.activeTab === 'providers' && !!this.configSnapshot && this.currentConfigSnapshot() !== this.configSnapshot;
+            },
+            hasUnsavedKeys() {
+                return !!this.keysSnapshot && this.currentKeysSnapshot() !== this.keysSnapshot;
+            },
+            availableModelSet() {
+                return new Set(this.availableModels);
             },
             // 按别名（自然排序）、优先级（小到大）、权重（大到小）排序
             sortedModelHealths() {

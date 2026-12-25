@@ -9,6 +9,7 @@ import (
 	"gin_base/app/service/upstream"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,26 +23,28 @@ import (
 // AdminController 管理后台控制器
 type AdminController struct {
 	manager          *upstream.Manager
-	apiKeys          []string
+	apiKeyMap        atomic.Pointer[map[string]appconfig.APIKeyConfig] // 无锁只读索引快照，支持高并发热重载
 	adminKey         string
 	configPath       string
 	maxRetries       int
 	detailLogEnabled atomic.Bool // 运行时开关：是否打印接口请求/响应 JSON 详情（默认关）
 	mu               sync.RWMutex
+	fileMu           sync.RWMutex // 保护配置文件读写，避免并发保存冲突
 }
 
 // NewAdminController 创建管理控制器
-func NewAdminController(manager *upstream.Manager, apiKeys []string, adminKey string, maxRetries int) *AdminController {
+func NewAdminController(manager *upstream.Manager, apiKeys []appconfig.APIKeyConfig, adminKey string, maxRetries int) *AdminController {
 	if maxRetries <= 0 {
 		maxRetries = 1
 	}
-	return &AdminController{
+	ctrl := &AdminController{
 		manager:    manager,
-		apiKeys:    apiKeys,
 		adminKey:   adminKey,
 		configPath: filepath.Join("app", "appconfig", "openai_proxy.yaml"),
 		maxRetries: maxRetries,
 	}
+	ctrl.SetAPIKeys(apiKeys)
+	return ctrl
 }
 
 // SetManager 设置 Manager（用于热重载）
@@ -75,18 +78,30 @@ func (c *AdminController) GetMaxRetries() int {
 	return c.maxRetries
 }
 
-// SetAPIKeys 设置 API Keys（用于热重载）
-func (c *AdminController) SetAPIKeys(apiKeys []string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.apiKeys = apiKeys
+// SetAPIKeys 设置 API Keys（用于热重载，原子替换只读查找索引）
+func (c *AdminController) SetAPIKeys(apiKeys []appconfig.APIKeyConfig) {
+	keyMap := make(map[string]appconfig.APIKeyConfig, len(apiKeys))
+	for _, k := range apiKeys {
+		item := k
+		if k.Enabled != nil {
+			v := *k.Enabled
+			item.Enabled = &v
+		}
+		item.Normalize() // 重新分配并去重 AllowedModels，保证索引内切片不可变
+		if item.Key == "" {
+			continue
+		}
+		keyMap[item.Key] = item
+	}
+	c.apiKeyMap.Store(&keyMap)
 }
 
-// GetAPIKeys 获取当前 API Keys
-func (c *AdminController) GetAPIKeys() []string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.apiKeys
+// APIKeySnapshot 无锁获取当前只读 API Key 索引快照（调用方不可修改）
+func (c *AdminController) APIKeySnapshot() map[string]appconfig.APIKeyConfig {
+	if p := c.apiKeyMap.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // SetAdminKey 设置管理密钥（用于热重载）
@@ -241,6 +256,229 @@ func (c *AdminController) GetHealth(ctx *gin.Context) {
 
 	stats := manager.GetStats()
 	response_helper.Success(ctx, "获取成功", stats)
+}
+
+// APIKeyItemDTO 管理接口传输用的单个密钥结构
+type APIKeyItemDTO struct {
+	Key           string   `json:"key"`
+	Name          string   `json:"name"`
+	Enabled       bool     `json:"enabled"`
+	AllowedModels []string `json:"allowed_models"`
+}
+
+// APIKeysResponse 密钥配置响应
+type APIKeysResponse struct {
+	APIKeys         []APIKeyItemDTO `json:"api_keys"`
+	AvailableModels []string        `json:"available_models"`
+}
+
+// SaveAPIKeysRequest 保存密钥配置请求
+type SaveAPIKeysRequest struct {
+	APIKeys []APIKeyItemDTO `json:"api_keys"`
+}
+
+// GetAPIKeysConfig 获取对外 API Keys 配置及当前可选模型列表
+func (c *AdminController) GetAPIKeysConfig(ctx *gin.Context) {
+	apiKey := ctx.GetHeader("X-API-Key")
+	if !c.ValidateAPIKey(apiKey) {
+		response_helper.Common(ctx, 401, "未授权")
+		return
+	}
+
+	config, err := c.loadConfig()
+	if err != nil {
+		response_helper.Fail(ctx, "读取配置失败: "+err.Error())
+		return
+	}
+
+	items := make([]APIKeyItemDTO, 0, len(config.APIKeys))
+	for _, k := range config.APIKeys {
+		k.Normalize()
+		allowed := k.AllowedModels
+		if allowed == nil {
+			allowed = []string{}
+		}
+		items = append(items, APIKeyItemDTO{
+			Key:           k.Key,
+			Name:          k.Name,
+			Enabled:       k.IsEnabled(),
+			AllowedModels: allowed,
+		})
+	}
+
+	response_helper.Success(ctx, "获取成功", APIKeysResponse{
+		APIKeys:         items,
+		AvailableModels: collectAvailableModels(config.Providers),
+	})
+}
+
+// SaveAPIKeysConfig 保存对外 API Keys 配置并立即热重载生效
+func (c *AdminController) SaveAPIKeysConfig(ctx *gin.Context) {
+	apiKey := ctx.GetHeader("X-API-Key")
+	if !c.ValidateAPIKey(apiKey) {
+		response_helper.Common(ctx, 401, "未授权")
+		return
+	}
+
+	var req SaveAPIKeysRequest
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		response_helper.Fail(ctx, "参数错误: "+err.Error())
+		return
+	}
+
+	apiKeys, err := parseAndValidateAPIKeys(req.APIKeys)
+	if err != nil {
+		response_helper.Fail(ctx, err.Error())
+		return
+	}
+
+	if err := c.saveAPIKeys(apiKeys); err != nil {
+		response_helper.Fail(ctx, "保存密钥配置失败: "+err.Error())
+		return
+	}
+
+	// 热重载内存中的 API Key 鉴权表
+	c.SetAPIKeys(apiKeys)
+
+	log_helper.Info(fmt.Sprintf("🔑 密钥配置已更新并热重载（共 %d 个密钥）", len(apiKeys)))
+	response_helper.Success(ctx, "保存成功")
+}
+
+// collectAvailableModels 从供应商配置中收集去重并排序后的所有模型别名
+func collectAvailableModels(providers []upstream.ProviderConfig) []string {
+	modelSet := make(map[string]struct{})
+	for _, p := range providers {
+		for _, mm := range p.ModelMappings {
+			alias := strings.TrimSpace(mm.Alias)
+			if alias == "" {
+				alias = strings.TrimSpace(mm.Upstream)
+			}
+			if alias != "" {
+				modelSet[alias] = struct{}{}
+			}
+		}
+	}
+	models := make([]string, 0, len(modelSet))
+	for m := range modelSet {
+		models = append(models, m)
+	}
+	sort.Strings(models)
+	return models
+}
+
+// parseAndValidateAPIKeys 清洗并校验提交的密钥配置列表
+func parseAndValidateAPIKeys(items []APIKeyItemDTO) ([]appconfig.APIKeyConfig, error) {
+	seenKeys := make(map[string]int, len(items))
+	seenNames := make(map[string]int, len(items))
+	result := make([]appconfig.APIKeyConfig, 0, len(items))
+
+	for i, item := range items {
+		cfg := appconfig.APIKeyConfig{
+			Key:           item.Key,
+			Name:          item.Name,
+			AllowedModels: item.AllowedModels,
+		}
+		if !item.Enabled {
+			disabled := false
+			cfg.Enabled = &disabled
+		}
+		cfg.Normalize()
+
+		if cfg.Name == "" {
+			return nil, fmt.Errorf("第 %d 个密钥的标识名称不能为空", i+1)
+		}
+		if !appconfig.IsValidAPIKeyName(cfg.Name) {
+			return nil, fmt.Errorf("第 %d 个密钥的标识名称「%s」格式无效，仅允许字母、数字、下划线(_)和连字符(-)", i+1, cfg.Name)
+		}
+		if prevIdx, exists := seenNames[cfg.Name]; exists {
+			return nil, fmt.Errorf("第 %d 个密钥的标识名称「%s」与第 %d 个密钥重复，请检查", i+1, cfg.Name, prevIdx+1)
+		}
+		if cfg.Key == "" {
+			return nil, fmt.Errorf("第 %d 个密钥不能为空", i+1)
+		}
+		if prevIdx, exists := seenKeys[cfg.Key]; exists {
+			return nil, fmt.Errorf("第 %d 个密钥与第 %d 个密钥重复，请检查", i+1, prevIdx+1)
+		}
+		seenNames[cfg.Name] = i
+		seenKeys[cfg.Key] = i
+		result = append(result, cfg)
+	}
+
+	return result, nil
+}
+
+// updateConfigYAML 读取配置文件为 yaml.Node，执行局部修改后写回，保留注释和未修改字段
+func (c *AdminController) updateConfigYAML(mutate func(mapNode *yaml.Node) error) error {
+	c.fileMu.Lock()
+	defer c.fileMu.Unlock()
+
+	data, err := os.ReadFile(c.configPath)
+	if err != nil {
+		return err
+	}
+
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return err
+	}
+
+	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return fmt.Errorf("invalid yaml structure")
+	}
+
+	mapNode := root.Content[0]
+	if mapNode.Kind != yaml.MappingNode {
+		return fmt.Errorf("expected mapping node")
+	}
+
+	if err := mutate(mapNode); err != nil {
+		return err
+	}
+
+	var buf bytes.Buffer
+	encoder := yaml.NewEncoder(&buf)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&root); err != nil {
+		_ = encoder.Close()
+		return err
+	}
+	if err := encoder.Close(); err != nil {
+		return err
+	}
+
+	return os.WriteFile(c.configPath, buf.Bytes(), 0644)
+}
+
+// saveAPIKeys 仅更新配置文件中的 api_keys 字段，保留其余配置和注释
+func (c *AdminController) saveAPIKeys(apiKeys []appconfig.APIKeyConfig) error {
+	return c.updateConfigYAML(func(mapNode *yaml.Node) error {
+		encodeKeys := apiKeys
+		if encodeKeys == nil {
+			encodeKeys = []appconfig.APIKeyConfig{}
+		}
+
+		var apiKeysNode yaml.Node
+		if err := apiKeysNode.Encode(encodeKeys); err != nil {
+			return err
+		}
+
+		for i := 0; i < len(mapNode.Content)-1; i += 2 {
+			if mapNode.Content[i].Value == "api_keys" {
+				oldVal := mapNode.Content[i+1]
+				apiKeysNode.HeadComment = oldVal.HeadComment
+				apiKeysNode.LineComment = oldVal.LineComment
+				apiKeysNode.FootComment = oldVal.FootComment
+				mapNode.Content[i+1] = &apiKeysNode
+				return nil
+			}
+		}
+
+		mapNode.Content = append(mapNode.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Value: "api_keys"},
+			&apiKeysNode,
+		)
+		return nil
+	})
 }
 
 // ConfigResponse 配置响应
@@ -406,6 +644,9 @@ func validateSaveConfigRequest(req *SaveConfigRequest) error {
 
 // loadConfig 加载配置文件
 func (c *AdminController) loadConfig() (*appconfig.OpenAIProxyConfig, error) {
+	c.fileMu.RLock()
+	defer c.fileMu.RUnlock()
+
 	data, err := os.ReadFile(c.configPath)
 	if err != nil {
 		return nil, err
@@ -421,113 +662,60 @@ func (c *AdminController) loadConfig() (*appconfig.OpenAIProxyConfig, error) {
 
 // saveConfig 保存配置到文件（更新 providers 和全局配置，保留其他字段和注释）
 func (c *AdminController) saveConfig(req *SaveConfigRequest) error {
-	// 读取原文件内容
-	data, err := os.ReadFile(c.configPath)
-	if err != nil {
-		return err
-	}
+	return c.updateConfigYAML(func(mapNode *yaml.Node) error {
+		var providersNode yaml.Node
+		if err := providersNode.Encode(req.Providers); err != nil {
+			return err
+		}
 
-	// 解析为 yaml.Node 以保留注释和格式
-	var root yaml.Node
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		return err
-	}
+		updateOrAddFieldString := func(key, value string) {
+			for i := 0; i < len(mapNode.Content)-1; i += 2 {
+				if mapNode.Content[i].Value == key {
+					mapNode.Content[i+1].Value = value
+					return
+				}
+			}
+			mapNode.Content = append(mapNode.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: key},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: value},
+			)
+		}
 
-	// root 是 Document 节点，其 Content[0] 是实际的 Map 节点
-	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
-		return fmt.Errorf("invalid yaml structure")
-	}
-
-	mapNode := root.Content[0]
-	if mapNode.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected mapping node")
-	}
-
-	// 序列化新的 providers
-	var providersNode yaml.Node
-	if err := providersNode.Encode(req.Providers); err != nil {
-		return err
-	}
-
-	// 更新或添加配置项的辅助函数
-	updateOrAddField := func(key string, value int) {
+		found := false
 		for i := 0; i < len(mapNode.Content)-1; i += 2 {
-			if mapNode.Content[i].Value == key {
-				mapNode.Content[i+1].Value = fmt.Sprintf("%d", value)
-				return
+			if mapNode.Content[i].Value == "providers" {
+				mapNode.Content[i+1] = &providersNode
+				found = true
+				break
 			}
 		}
-		// 未找到则添加
-		mapNode.Content = append(mapNode.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Value: key},
-			&yaml.Node{Kind: yaml.ScalarNode, Value: fmt.Sprintf("%d", value)},
-		)
-	}
-
-	updateOrAddFieldString := func(key string, value string) {
-		for i := 0; i < len(mapNode.Content)-1; i += 2 {
-			if mapNode.Content[i].Value == key {
-				mapNode.Content[i+1].Value = value
-				return
-			}
+		if !found {
+			mapNode.Content = append(mapNode.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "providers"},
+				&providersNode,
+			)
 		}
-		mapNode.Content = append(mapNode.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Value: key},
-			&yaml.Node{Kind: yaml.ScalarNode, Value: value},
-		)
-	}
 
-	// 在 map 中找到 providers 键并替换值
-	found := false
-	for i := 0; i < len(mapNode.Content)-1; i += 2 {
-		keyNode := mapNode.Content[i]
-		if keyNode.Value == "providers" {
-			// 替换 providers 的值节点
-			mapNode.Content[i+1] = &providersNode
-			found = true
-			break
+		if req.MaxRetries != nil {
+			updateOrAddFieldString("max_retries", strconv.Itoa(*req.MaxRetries))
 		}
-	}
-
-	// 如果没找到 providers 键，添加到末尾
-	if !found {
-		keyNode := &yaml.Node{
-			Kind:  yaml.ScalarNode,
-			Value: "providers",
+		if req.MaxFailures != nil {
+			updateOrAddFieldString("max_failures", strconv.Itoa(*req.MaxFailures))
 		}
-		mapNode.Content = append(mapNode.Content, keyNode, &providersNode)
-	}
-
-	// 更新全局配置参数（如果提供了）
-	if req.MaxRetries != nil {
-		updateOrAddField("max_retries", *req.MaxRetries)
-	}
-	if req.MaxFailures != nil {
-		updateOrAddField("max_failures", *req.MaxFailures)
-	}
-	if req.RecoveryInterval != nil {
-		updateOrAddField("recovery_interval", *req.RecoveryInterval)
-	}
-	if req.RecoveryBackoffFactor != nil {
-		updateOrAddFieldString("recovery_backoff_factor", strconv.FormatFloat(*req.RecoveryBackoffFactor, 'f', -1, 64))
-	}
-	if req.RecoveryMaxInterval != nil {
-		updateOrAddField("recovery_max_interval", *req.RecoveryMaxInterval)
-	}
-	if req.HealthCheckPeriod != nil {
-		updateOrAddField("health_check_period", *req.HealthCheckPeriod)
-	}
-
-	// 序列化回 yaml
-	var buf bytes.Buffer
-	encoder := yaml.NewEncoder(&buf)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(&root); err != nil {
-		return err
-	}
-	encoder.Close()
-
-	return os.WriteFile(c.configPath, buf.Bytes(), 0644)
+		if req.RecoveryInterval != nil {
+			updateOrAddFieldString("recovery_interval", strconv.Itoa(*req.RecoveryInterval))
+		}
+		if req.RecoveryBackoffFactor != nil {
+			updateOrAddFieldString("recovery_backoff_factor", strconv.FormatFloat(*req.RecoveryBackoffFactor, 'f', -1, 64))
+		}
+		if req.RecoveryMaxInterval != nil {
+			updateOrAddFieldString("recovery_max_interval", strconv.Itoa(*req.RecoveryMaxInterval))
+		}
+		if req.HealthCheckPeriod != nil {
+			updateOrAddFieldString("health_check_period", strconv.Itoa(*req.HealthCheckPeriod))
+		}
+		return nil
+	})
 }
 
 // GetLogs 获取最新日志
@@ -641,6 +829,9 @@ func (c *AdminController) reloadManager(config *appconfig.OpenAIProxyConfig) err
 	if config.AdminKey != "" {
 		c.SetAdminKey(config.AdminKey)
 	}
+
+	// 同步最新 APIKeys
+	c.SetAPIKeys(config.APIKeys)
 
 	// 停止旧的 Manager
 	if oldManager != nil {

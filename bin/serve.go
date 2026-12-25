@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/mitchellh/mapstructure"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -175,9 +176,17 @@ func loadOpenAIProxyConfig() *appconfig.OpenAIProxyConfig {
 	}
 
 	var config appconfig.OpenAIProxyConfig
-	if err := v.Unmarshal(&config); err != nil {
+	decodeHook := mapstructure.ComposeDecodeHookFunc(
+		mapstructure.StringToTimeDurationHookFunc(),
+		mapstructure.StringToSliceHookFunc(","),
+		appconfig.APIKeyDecodeHookFunc(),
+	)
+	if err := v.Unmarshal(&config, viper.DecodeHook(decodeHook)); err != nil {
 		logrus.Errorf("Failed to unmarshal openai_proxy config: %v", err)
 		return nil
+	}
+	for i := range config.APIKeys {
+		config.APIKeys[i].Normalize()
 	}
 
 	return &config

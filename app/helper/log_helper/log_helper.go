@@ -64,17 +64,32 @@ func InitlogHelper() {
 
 // 写日志
 func Info(args ...interface{}) {
+	if logHelper == nil {
+		return
+	}
 	logHelper.Info(args...)
 }
 func Error(args ...interface{}) {
+	if logHelper == nil {
+		return
+	}
 	logHelper.Error(args...)
 }
 func Warning(args ...interface{}) {
+	if logHelper == nil {
+		return
+	}
 	logHelper.Warning(args...)
 }
 func Debug(args ...interface{}) {
+	if logHelper == nil {
+		return
+	}
 	logHelper.Debug(args...)
 }
 func Fatal(args ...interface{}) {
+	if logHelper == nil {
+		return
+	}
 	logHelper.Fatal(args...)
 }

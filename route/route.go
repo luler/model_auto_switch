@@ -1,6 +1,7 @@
 package route
 
 import (
+	"gin_base/app/appconfig"
 	"gin_base/app/controller/admin"
 	"gin_base/app/controller/common"
 	"gin_base/app/controller/openai"
@@ -25,7 +26,7 @@ func InitRouter(e *gin.Engine) {
 }
 
 // InitOpenAIRouter 初始化 OpenAI 兼容路由
-func InitOpenAIRouter(e *gin.Engine, manager *upstream.Manager, apiKeys []string, adminKey string, maxRetries int) *admin.AdminController {
+func InitOpenAIRouter(e *gin.Engine, manager *upstream.Manager, apiKeys []appconfig.APIKeyConfig, adminKey string, maxRetries int) *admin.AdminController {
 	// 创建 Admin 控制器
 	adminCtrl := admin.NewAdminController(manager, apiKeys, adminKey, maxRetries)
 
@@ -46,6 +47,8 @@ func InitOpenAIRouter(e *gin.Engine, manager *upstream.Manager, apiKeys []string
 	adminAPI.POST("/health/reset-stats", adminCtrl.ResetStats)
 	adminAPI.GET("/config", adminCtrl.GetConfig)
 	adminAPI.POST("/config", adminCtrl.SaveConfig)
+	adminAPI.GET("/api-keys", adminCtrl.GetAPIKeysConfig)
+	adminAPI.POST("/api-keys", adminCtrl.SaveAPIKeysConfig)
 	adminAPI.GET("/logs", adminCtrl.GetLogs)
 	adminAPI.DELETE("/logs", adminCtrl.ClearLogs)
 	adminAPI.GET("/logs/detail", adminCtrl.GetDetailLog)
@@ -54,10 +57,8 @@ func InitOpenAIRouter(e *gin.Engine, manager *upstream.Manager, apiKeys []string
 	// v1 API 组
 	v1 := e.Group("/v1")
 
-	// 应用认证中间件
-	if len(apiKeys) > 0 {
-		v1.Use(middleware.OpenAIAuthMultiKeys(apiKeys))
-	}
+	// 应用动态认证中间件（支持管理后台热重载与模型权限控制）
+	v1.Use(middleware.OpenAIAuth(adminCtrl))
 
 	// Chat Completions
 	v1.POST("/chat/completions", ctrl.ChatCompletions)
