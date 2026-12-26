@@ -16,14 +16,54 @@ import (
 	"time"
 )
 
+// 模型特性常量
+const (
+	FeatureNoImage = "no_image" // 不支持图片输入
+)
+
 // ModelMapping 模型映射配置
 type ModelMapping struct {
-	Alias       string `json:"alias" yaml:"alias" mapstructure:"alias"`                                          // 对外暴露的别名（可选，不填则等于 upstream）
-	Upstream    string `json:"upstream" yaml:"upstream" mapstructure:"upstream"`                                 // 上游实际模型名（必填）
-	Priority    int    `json:"priority" yaml:"priority" mapstructure:"priority"`                                 // 优先级（数值越小优先级越高，默认0）
-	Weight      int    `json:"weight" yaml:"weight" mapstructure:"weight"`                                       // 负载均衡权重（默认1）
-	Timeout     int    `json:"timeout" yaml:"timeout" mapstructure:"timeout"`                                    // 单模型超时时间（秒，<=0表示使用供应商配置）
-	MaxFailures *int   `json:"max_failures,omitempty" yaml:"max_failures,omitempty" mapstructure:"max_failures"` // 该模型的连续失败阈值（可选，不填则使用全局配置）
+	Alias       string   `json:"alias" yaml:"alias" mapstructure:"alias"`                                          // 对外暴露的别名（可选，不填则等于 upstream）
+	Upstream    string   `json:"upstream" yaml:"upstream" mapstructure:"upstream"`                                 // 上游实际模型名（必填）
+	Priority    int      `json:"priority" yaml:"priority" mapstructure:"priority"`                                 // 优先级（数值越小优先级越高，默认0）
+	Weight      int      `json:"weight" yaml:"weight" mapstructure:"weight"`                                       // 负载均衡权重（默认1）
+	Timeout     int      `json:"timeout" yaml:"timeout" mapstructure:"timeout"`                                    // 单模型超时时间（秒，<=0表示使用供应商配置）
+	Features    []string `json:"features,omitempty" yaml:"features,omitempty" mapstructure:"features"`             // 模型特性（如 no_image）
+	MaxFailures *int     `json:"max_failures,omitempty" yaml:"max_failures,omitempty" mapstructure:"max_failures"` // 该模型的连续失败阈值（可选，不填则使用全局配置）
+}
+
+// NormalizeFeatures 清理特性列表中的空白项并去重
+func NormalizeFeatures(features []string) []string {
+	if len(features) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(features))
+	cleaned := make([]string, 0, len(features))
+	for _, f := range features {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if _, exists := seen[f]; exists {
+			continue
+		}
+		seen[f] = struct{}{}
+		cleaned = append(cleaned, f)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
+}
+
+// HasFeature 检查模型映射是否包含指定特性
+func (mm *ModelMapping) HasFeature(feature string) bool {
+	for _, f := range mm.Features {
+		if f == feature {
+			return true
+		}
+	}
+	return false
 }
 
 // ProviderConfig 上游供应商配置
@@ -107,22 +147,23 @@ const (
 
 // ProviderModelHealth 供应商模型健康信息
 type ProviderModelHealth struct {
-	ProviderName      string  `json:"provider_name"`
-	ModelAlias        string  `json:"model_alias"`    // 模型别名
-	UpstreamModel     string  `json:"upstream_model"` // 上游模型名
-	Healthy           bool    `json:"healthy"`
-	UnhealthySince    int64   `json:"unhealthy_since"`     // 开始异常的时间戳(秒)，健康时为0
-	TodayFailureCount int32   `json:"today_failure_count"` // 今日失败请求数
-	FailureCount      int32   `json:"failure_count"`
-	TodaySuccessReqs  int64   `json:"today_success_requests"` // 今日成功请求数
-	TodayTotalReqs    int64   `json:"today_total_requests"`   // 今日总请求数
-	TodaySuccessRate  float64 `json:"today_success_rate"`     // 今日成功率(%)
-	TotalReqs         int64   `json:"total_requests"`         // 总请求数
-	SuccessReqs       int64   `json:"success_requests"`       // 成功请求数
-	SuccessRate       float64 `json:"success_rate"`           // 成功率(%)
-	Priority          int     `json:"priority"`               // 优先级
-	Weight            int     `json:"weight"`                 // 权重
-	Timeout           int     `json:"timeout"`                // 超时时间（秒）
+	ProviderName      string   `json:"provider_name"`
+	ModelAlias        string   `json:"model_alias"`    // 模型别名
+	UpstreamModel     string   `json:"upstream_model"` // 上游模型名
+	Healthy           bool     `json:"healthy"`
+	UnhealthySince    int64    `json:"unhealthy_since"`     // 开始异常的时间戳(秒)，健康时为0
+	TodayFailureCount int32    `json:"today_failure_count"` // 今日失败请求数
+	FailureCount      int32    `json:"failure_count"`
+	TodaySuccessReqs  int64    `json:"today_success_requests"` // 今日成功请求数
+	TodayTotalReqs    int64    `json:"today_total_requests"`   // 今日总请求数
+	TodaySuccessRate  float64  `json:"today_success_rate"`     // 今日成功率(%)
+	TotalReqs         int64    `json:"total_requests"`         // 总请求数
+	SuccessReqs       int64    `json:"success_requests"`       // 成功请求数
+	SuccessRate       float64  `json:"success_rate"`           // 成功率(%)
+	Priority          int      `json:"priority"`               // 优先级
+	Weight            int      `json:"weight"`                 // 权重
+	Timeout           int      `json:"timeout"`                // 超时时间（秒）
+	Features          []string `json:"features,omitempty"`     // 模型特性
 }
 
 // ProviderStats 供应商统计信息
@@ -203,6 +244,7 @@ func NewManager(configs []ProviderConfig, mgrConfig ManagerConfig) *Manager {
 			if cfg.ModelMappings[i].Timeout < 0 {
 				cfg.ModelMappings[i].Timeout = 0
 			}
+			cfg.ModelMappings[i].Features = NormalizeFeatures(cfg.ModelMappings[i].Features)
 		}
 
 		// 创建优化的 Transport 配置
@@ -301,45 +343,48 @@ func (p *Provider) GetModelTimeout(upstreamModel string) time.Duration {
 // 综合优先级 = Provider.Priority + Model.Priority
 // 综合权重 = Provider.Weight * Model.Weight
 func (m *Manager) GetProviderModels(alias string) []ProviderModel {
+	return m.GetProviderModelsFiltered(alias, nil, nil)
+}
+
+// GetProviderModelsFiltered 获取所有支持指定别名且满足过滤条件的 ProviderModel 组合（按优先级和权重排序）
+// filter 返回 false 时跳过该模型，并在提供 onSkip 时触发回调
+func (m *Manager) GetProviderModelsFiltered(alias string, filter func(ModelMapping) bool, onSkip func(ProviderModel)) []ProviderModel {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	var candidates []ProviderModel
+	var unhealthyFallback []ProviderModel
 
-	// 收集所有支持该别名的 ProviderModel（按模型健康状态过滤）
+	// 收集所有支持该别名的 ProviderModel（先按 filter 过滤，再按模型健康状态区分）
 	for _, p := range m.providers {
-		if indices, ok := p.modelIndex[alias]; ok {
-			for _, idx := range indices {
-				mm := p.Config.ModelMappings[idx]
-				// 检查该upstream是否健康（使用上游模型名作为key）
-				if health, exists := p.modelHealths[mm.Upstream]; exists {
-					p.mu.RLock()
-					healthy := health.Healthy.Load()
-					p.mu.RUnlock()
-					if !healthy {
-						continue // 跳过不健康的upstream
-					}
-					candidates = append(candidates, ProviderModel{
-						Provider: p,
-						Mapping:  mm,
-					})
+		indices, ok := p.modelIndex[alias]
+		if !ok {
+			continue
+		}
+		for _, idx := range indices {
+			mm := p.Config.ModelMappings[idx]
+			pm := ProviderModel{
+				Provider: p,
+				Mapping:  mm,
+			}
+			if filter != nil && !filter(mm) {
+				if onSkip != nil {
+					onSkip(pm)
 				}
+				continue
+			}
+			// 检查该upstream是否健康（使用上游模型名作为key）
+			if health, exists := p.modelHealths[mm.Upstream]; exists && health.Healthy.Load() {
+				candidates = append(candidates, pm)
+			} else {
+				unhealthyFallback = append(unhealthyFallback, pm)
 			}
 		}
 	}
 
-	// 如果没有健康的，使用所有的（作为最后手段）
+	// 如果没有健康的，使用不健康的（作为最后手段）
 	if len(candidates) == 0 {
-		for _, p := range m.providers {
-			if indices, ok := p.modelIndex[alias]; ok {
-				for _, idx := range indices {
-					candidates = append(candidates, ProviderModel{
-						Provider: p,
-						Mapping:  p.Config.ModelMappings[idx],
-					})
-				}
-			}
-		}
+		candidates = unhealthyFallback
 	}
 
 	// 按综合优先级分组，然后在同优先级内按综合权重排序
@@ -427,7 +472,11 @@ func (mm *ModelMapping) GetTimeout(providerTimeout int) time.Duration {
 
 // SelectProviderModel 从同优先级组中按权重选择一个（用于负载均衡）
 func (m *Manager) SelectProviderModel(alias string) *ProviderModel {
-	candidates := m.GetProviderModels(alias)
+	return m.SelectProviderModelFrom(m.GetProviderModels(alias))
+}
+
+// SelectProviderModelFrom 从已排序的候选列表中按最高优先级组加权轮询选择一个
+func (m *Manager) SelectProviderModelFrom(candidates []ProviderModel) *ProviderModel {
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -1117,6 +1166,7 @@ func (m *Manager) GetStats() []ProviderStats {
 				Priority:          mm.Priority,
 				Weight:            mm.Weight,
 				Timeout:           mm.Timeout,
+				Features:          mm.Features,
 			})
 		}
 		p.mu.RUnlock()

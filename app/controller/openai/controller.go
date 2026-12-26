@@ -230,11 +230,30 @@ func (c *Controller) ChatCompletions(ctx *gin.Context) {
 		return
 	}
 
-	// 使用负载均衡选择首选 ProviderModel，然后获取完整列表用于故障转移
-	providerModels := c.getLoadBalancedProviderModels(req.Model)
+	// 若请求包含图片，跳过配置了「不支持图片」特性的模型
+	var providerModels []upstream.ProviderModel
+	var skippedNoImage []string
+	if hasImageInMessages(req.Messages) {
+		allModels := c.getManager().GetProviderModelsFiltered(req.Model, func(mm upstream.ModelMapping) bool {
+			return !mm.HasFeature(upstream.FeatureNoImage)
+		}, func(pm upstream.ProviderModel) {
+			skippedNoImage = append(skippedNoImage, fmt.Sprintf("%s/%s", pm.Provider.Config.Name, pm.Mapping.Upstream))
+		})
+		if len(skippedNoImage) > 0 {
+			log_helper.Info(fmt.Sprintf("⏭️ %s[     0ms] %s skip image-unsupported: %s", reqTag, req.Model, strings.Join(skippedNoImage, ", ")))
+		}
+		providerModels = c.loadBalanceProviderModels(allModels)
+	} else {
+		providerModels = c.getLoadBalancedProviderModels(req.Model)
+	}
+
 	if len(providerModels) == 0 {
-		log_helper.Error(fmt.Sprintf("⛔ %s[     0ms] %s no provider available for model: %s", reqTag, req.Model, req.Model))
-		c.sendError(ctx, http.StatusServiceUnavailable, "service_unavailable", "no provider available for model: "+req.Model)
+		msg := "no provider available for model: " + req.Model
+		if len(skippedNoImage) > 0 {
+			msg += " (image input not supported)"
+		}
+		log_helper.Error(fmt.Sprintf("⛔ %s[     0ms] %s %s", reqTag, req.Model, msg))
+		c.sendError(ctx, http.StatusServiceUnavailable, "service_unavailable", msg)
 		return
 	}
 
@@ -380,18 +399,46 @@ func copyRequestHeaders(ctx *gin.Context) map[string]string {
 	return headers
 }
 
+// hasImageInMessages 检查聊天消息中是否包含图片内容
+func hasImageInMessages(messages []model.ChatMessage) bool {
+	for _, msg := range messages {
+		parts, ok := msg.Content.([]interface{})
+		if !ok {
+			continue
+		}
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if partType, ok := part["type"].(string); ok {
+				if partType == "image_url" || partType == "input_image" || partType == "image" {
+					return true
+				}
+			}
+			if imgURL, exists := part["image_url"]; exists && imgURL != nil {
+				if s, isStr := imgURL.(string); !isStr || s != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // getLoadBalancedProviderModels 获取负载均衡后的 ProviderModel 列表
 // 首选的 provider 会被放在第一位，其余按优先级/权重顺序排列用于故障转移
 func (c *Controller) getLoadBalancedProviderModels(alias string) []upstream.ProviderModel {
-	manager := c.getManager()
-	// 获取按优先级/权重排序的完整列表
-	allModels := manager.GetProviderModels(alias)
+	return c.loadBalanceProviderModels(c.getManager().GetProviderModels(alias))
+}
+
+func (c *Controller) loadBalanceProviderModels(allModels []upstream.ProviderModel) []upstream.ProviderModel {
 	if len(allModels) <= 1 {
 		return allModels
 	}
 
 	// 使用负载均衡选择首选 ProviderModel
-	selected := manager.SelectProviderModel(alias)
+	selected := c.getManager().SelectProviderModelFrom(allModels)
 	if selected == nil {
 		return allModels
 	}

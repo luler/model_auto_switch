@@ -697,13 +697,14 @@ func (c *AdminController) SaveConfig(ctx *gin.Context) {
 	response_helper.Success(ctx, "保存成功")
 }
 
-// trimModelMappings 清理所有供应商模型映射名称两端的空白字符
+// trimModelMappings 清理所有供应商模型映射名称两端的空白字符及特性去重
 func trimModelMappings(req *SaveConfigRequest) {
 	for pIdx := range req.Providers {
 		for mIdx := range req.Providers[pIdx].ModelMappings {
 			mapping := &req.Providers[pIdx].ModelMappings[mIdx]
 			mapping.Upstream = strings.TrimSpace(mapping.Upstream)
 			mapping.Alias = strings.TrimSpace(mapping.Alias)
+			mapping.Features = upstream.NormalizeFeatures(mapping.Features)
 		}
 	}
 }
