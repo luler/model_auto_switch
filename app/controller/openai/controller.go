@@ -127,13 +127,103 @@ func generateRequestTag(ctx *gin.Context) string {
 	return fmt.Sprintf("[%-10s][%s]", name, generateRequestID())
 }
 
+// tokenUsage 响应中解析出的输入/输出 token 数
+type tokenUsage struct {
+	PromptTokens     int
+	CompletionTokens int
+	Valid            bool
+}
+
+// emptyTokenTag 无 token 统计（失败或上游未返回 usage）时的默认占位，与 formatTokenUsage 等宽对齐
+const emptyTokenTag = "[↑       - ↓      -]"
+
+// formatTokenUsage 将输入/输出 token 格式化为等宽固定宽度标签 "[↑ 1000000 ↓ 111111]"
+// 输入占 7 位（覆盖百万级上下文），输出占 6 位；无有效 usage 时返回默认占位以保持整列对齐。
+func formatTokenUsage(u tokenUsage) string {
+	if !u.Valid {
+		return emptyTokenTag
+	}
+	return fmt.Sprintf("[↑ %7d ↓ %6d]", u.PromptTokens, u.CompletionTokens)
+}
+
+// extractTokenUsage 从响应 JSON 或单条 SSE 负载中轻量提取输入/输出 token 数。
+// 从末尾反向定位 `"usage": {` 并仅解码该子对象（约百字节），避免对完整响应体做 JSON 反序列化，
+// 且直接跳过无 usage 或 `"usage": null` 的流式块，保持近零开销。
+func extractTokenUsage(data []byte) tokenUsage {
+	key := []byte(`"usage"`)
+	end := len(data)
+	for end > 0 {
+		idx := bytes.LastIndex(data[:end], key)
+		if idx < 0 {
+			return tokenUsage{}
+		}
+		end = idx
+		// 跳过 JSON 字符串内的转义片段（如 \"usage\"）
+		if idx > 0 && data[idx-1] == '\\' {
+			continue
+		}
+		i := idx + len(key)
+		for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+		if i >= len(data) || data[i] != ':' {
+			continue
+		}
+		i++
+		for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+		if i >= len(data) || data[i] != '{' {
+			continue
+		}
+		var u struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			InputTokens      int `json:"input_tokens"`
+			OutputTokens     int `json:"output_tokens"`
+		}
+		if err := json.NewDecoder(bytes.NewReader(data[i:])).Decode(&u); err != nil {
+			continue
+		}
+		in := u.PromptTokens
+		if in == 0 && u.InputTokens > 0 {
+			in = u.InputTokens
+		}
+		out := u.CompletionTokens
+		if out == 0 && u.OutputTokens > 0 {
+			out = u.OutputTokens
+		}
+		if in > 0 || out > 0 {
+			return tokenUsage{
+				PromptTokens:     in,
+				CompletionTokens: out,
+				Valid:            true,
+			}
+		}
+	}
+	return tokenUsage{}
+}
+
+func mergeTokenUsage(dst *tokenUsage, src tokenUsage) {
+	if !src.Valid {
+		return
+	}
+	if src.PromptTokens > 0 {
+		dst.PromptTokens = src.PromptTokens
+	}
+	if src.CompletionTokens > 0 {
+		dst.CompletionTokens = src.CompletionTokens
+	}
+	dst.Valid = true
+}
+
 // maybeLogBody 在详情日志开启时打印请求/响应 JSON。
 // prefix 为 "request" 或 "model #n operation -> provider/upstream response"，保持 reqTag 本身不变。
 func (c *Controller) maybeLogBody(emoji, reqTag string, startTime time.Time, prefix string, body []byte) {
 	if !c.configGetter.IsDetailLogEnabled() || len(body) == 0 {
 		return
 	}
-	log_helper.Info(fmt.Sprintf("%s %s[%s] %s: %s", emoji, reqTag, formatDuration(time.Since(startTime)), prefix, truncateLogJSON(compactJSONForLog(body), detailLogMaxBytes)))
+	log_helper.Info(fmt.Sprintf("%s %s[%s]%s %s: %s", emoji, reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, prefix, truncateLogJSON(compactJSONForLog(body), detailLogMaxBytes)))
 }
 
 func responseLogPrefix(aliasModel, attemptTag, operation string, pm upstream.ProviderModel) string {
@@ -240,7 +330,7 @@ func (c *Controller) ChatCompletions(ctx *gin.Context) {
 			skippedNoImage = append(skippedNoImage, fmt.Sprintf("%s/%s", pm.Provider.Config.Name, pm.Mapping.Upstream))
 		})
 		if len(skippedNoImage) > 0 {
-			log_helper.Info(fmt.Sprintf("⏭️ %s[     0ms] %s skip image-unsupported: %s", reqTag, req.Model, strings.Join(skippedNoImage, ", ")))
+			log_helper.Info(fmt.Sprintf("⏭️ %s[     0ms]%s %s skip image-unsupported: %s", reqTag, emptyTokenTag, req.Model, strings.Join(skippedNoImage, ", ")))
 		}
 		providerModels = c.loadBalanceProviderModels(allModels)
 	} else {
@@ -252,7 +342,7 @@ func (c *Controller) ChatCompletions(ctx *gin.Context) {
 		if len(skippedNoImage) > 0 {
 			msg += " (image input not supported)"
 		}
-		log_helper.Error(fmt.Sprintf("⛔ %s[     0ms] %s %s", reqTag, req.Model, msg))
+		log_helper.Error(fmt.Sprintf("⛔ %s[     0ms]%s %s %s", reqTag, emptyTokenTag, req.Model, msg))
 		c.sendError(ctx, http.StatusServiceUnavailable, "service_unavailable", msg)
 		return
 	}
@@ -297,7 +387,7 @@ func (c *Controller) ImagesGenerations(ctx *gin.Context) {
 	}
 	providerModels := c.getLoadBalancedProviderModels(req.Model)
 	if len(providerModels) == 0 {
-		log_helper.Error(fmt.Sprintf("⛔ %s[     0ms] %s image generations no provider available for model: %s", reqTag, req.Model, req.Model))
+		log_helper.Error(fmt.Sprintf("⛔ %s[     0ms]%s %s image generations no provider available for model: %s", reqTag, emptyTokenTag, req.Model, req.Model))
 		c.sendError(ctx, http.StatusServiceUnavailable, "service_unavailable", "no provider available for model: "+req.Model)
 		return
 	}
@@ -343,7 +433,7 @@ func (c *Controller) ImagesEdits(ctx *gin.Context) {
 		}
 		providerModels := c.getLoadBalancedProviderModels(req.Model)
 		if len(providerModels) == 0 {
-			log_helper.Error(fmt.Sprintf("⛔ %s[     0ms] %s image edits no provider available for model: %s", reqTag, req.Model, req.Model))
+			log_helper.Error(fmt.Sprintf("⛔ %s[     0ms]%s %s image edits no provider available for model: %s", reqTag, emptyTokenTag, req.Model, req.Model))
 			c.sendError(ctx, http.StatusServiceUnavailable, "service_unavailable", "no provider available for model: "+req.Model)
 			return
 		}
@@ -370,7 +460,7 @@ func (c *Controller) ImagesEdits(ctx *gin.Context) {
 		}
 		providerModels := c.getLoadBalancedProviderModels(aliasModel)
 		if len(providerModels) == 0 {
-			log_helper.Error(fmt.Sprintf("⛔ %s[     0ms] %s image edits no provider available for model: %s", reqTag, aliasModel, aliasModel))
+			log_helper.Error(fmt.Sprintf("⛔ %s[     0ms]%s %s image edits no provider available for model: %s", reqTag, emptyTokenTag, aliasModel, aliasModel))
 			c.sendError(ctx, http.StatusServiceUnavailable, "service_unavailable", "no provider available for model: "+aliasModel)
 			return
 		}
@@ -531,7 +621,7 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 		// 检查客户端是否已断开连接，避免无意义的重试
 		if ctx.Request.Context().Err() != nil {
 			lastErr = ctx.Request.Context().Err()
-			log_helper.Warning(fmt.Sprintf("🔌 %s[%s] %s client disconnected, stopping retries", reqTag, formatDuration(time.Since(startTime)), aliasModel))
+			log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s client disconnected, stopping retries", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel))
 			break
 		}
 
@@ -552,10 +642,10 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 			lastErr = err
 			// 客户端取消不算上游失败
 			if ctx.Request.Context().Err() != nil {
-				log_helper.Warning(fmt.Sprintf("🔌 %s[%s] %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName))
+				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName))
 				break
 			}
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, err))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, err))
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -568,10 +658,10 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 			lastErr = err
 			// 客户端取消不算上游失败
 			if ctx.Request.Context().Err() != nil {
-				log_helper.Warning(fmt.Sprintf("🔌 %s[%s] %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName))
+				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName))
 				break
 			}
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, err))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, err))
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -579,7 +669,7 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 		// 检查HTTP状态码 - 非200都视为失败
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("upstream returned status %d", resp.StatusCode)
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, resp.StatusCode))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, resp.StatusCode))
 			c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), respBody)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
@@ -589,21 +679,25 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 		respBody = processResponseBody(respBody, pm.Mapping.Upstream, aliasModel)
 		c.getManager().RecordSuccess(pm.Provider, aliasModel, pm.Mapping.Upstream)
 		ctx.Data(resp.StatusCode, "application/json", respBody)
-		// 响应已写入客户端后再输出日志，耗时为端到端总耗时
-		log_helper.Info(fmt.Sprintf("✅ %s[%s] %s %s %s -> %s/%s", reqTag, formatDuration(time.Since(startTime)), aliasModel, attemptTag, operation, pm.Provider.Config.Name, pm.Mapping.Upstream))
+		// 响应已写入客户端后再输出日志，耗时为端到端总耗时；仅 completions 提取 usage
+		var usage tokenUsage
+		if upstreamPath == "/v1/chat/completions" {
+			usage = extractTokenUsage(respBody)
+		}
+		log_helper.Info(fmt.Sprintf("✅ %s[%s]%s %s %s %s -> %s/%s", reqTag, formatDuration(time.Since(startTime)), formatTokenUsage(usage), aliasModel, attemptTag, operation, pm.Provider.Config.Name, pm.Mapping.Upstream))
 		c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), respBody)
 		return
 	}
 
 	// 客户端已断开，输出唯一终态 ⛔ 并退出
 	if ctx.Request.Context().Err() != nil {
-		log_helper.Error(fmt.Sprintf("⛔ %s[%s] %s %s client disconnected, aborted, tried: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, operation, triedProviders))
+		log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s client disconnected, aborted, tried: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, operation, triedProviders))
 		return
 	}
 
 	// 所有供应商都失败，输出唯一终态 ⛔
 	errMsg := fmt.Sprintf("all providers failed: %v", lastErr)
-	log_helper.Error(fmt.Sprintf("⛔ %s[%s] %s %s all providers failed: %v, tried: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, operation, lastErr, triedProviders))
+	log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s all providers failed: %v, tried: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, operation, lastErr, triedProviders))
 	c.maybeLogUpstreamError(reqTag, startTime, errMsg, triedProviders)
 	c.sendError(ctx, http.StatusBadGateway, "upstream_error", errMsg)
 }
@@ -630,7 +724,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 		// 检查客户端是否已断开连接，避免无意义的重试
 		if ctx.Request.Context().Err() != nil {
 			lastErr = ctx.Request.Context().Err()
-			log_helper.Warning(fmt.Sprintf("🔌 %s[%s] %s client disconnected, stopping retries", reqTag, formatDuration(time.Since(startTime)), aliasModel))
+			log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s client disconnected, stopping retries", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel))
 			break
 		}
 
@@ -671,10 +765,10 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			}
 			// 客户端取消不算上游失败
 			if ctx.Request.Context().Err() != nil {
-				log_helper.Warning(fmt.Sprintf("🔌 %s[%s] %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName))
+				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName))
 				break
 			}
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, lastErr))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -685,7 +779,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			errBody := c.readBodyForDetailLog(resp.Body)
 			resp.Body.Close()
 			lastErr = fmt.Errorf("upstream returned status %d", resp.StatusCode)
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, resp.StatusCode))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, resp.StatusCode))
 			c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), errBody)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
@@ -760,7 +854,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			releaseFirstByte()
 			resp.Body.Close()
 			lastErr = fmt.Errorf("first-byte timeout (%ds)", timeoutSec)
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, lastErr))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
 			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, pm.Mapping.Upstream, aliasModel)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
@@ -770,7 +864,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			releaseFirstByte()
 			resp.Body.Close()
 			lastErr = streamErr
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, lastErr))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
 			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, pm.Mapping.Upstream, aliasModel)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
@@ -781,7 +875,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			releaseFirstByte()
 			resp.Body.Close()
 			lastErr = fmt.Errorf("empty stream: no content generated")
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s] %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, i+1, operation, providerName, lastErr))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
 			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, pm.Mapping.Upstream, aliasModel)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
@@ -793,32 +887,33 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 		}
 		c.getManager().RecordSuccess(pm.Provider, aliasModel, pm.Mapping.Upstream)
 		detailEnabled := c.configGetter.IsDetailLogEnabled()
-		finalJSON := c.streamResponseWithBufferedLines(ctx, resp, reader, bufferedLines, pm.Mapping.Upstream, aliasModel, detailEnabled)
+		parseUsage := upstreamPath == "/v1/chat/completions"
+		finalJSON, usage := c.streamResponseWithBufferedLines(ctx, resp, reader, bufferedLines, pm.Mapping.Upstream, aliasModel, detailEnabled, parseUsage)
 		// 流转发已结束，释放首字节超时 ctx 资源（resp.Body 已由 streamResponseWithBufferedLines 内部关闭）
 		cancelFirstByte()
 
 		// 若传输中途客户端挂断：输出唯一终态 ⛔（不再误报 ✅）
 		if ctx.Request.Context().Err() != nil {
-			log_helper.Error(fmt.Sprintf("⛔ %s[%s] %s %s %s stream disconnected by client -> %s/%s", reqTag, formatDuration(time.Since(startTime)), aliasModel, attemptTag, operation, pm.Provider.Config.Name, pm.Mapping.Upstream))
+			log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s %s stream disconnected by client -> %s/%s", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attemptTag, operation, pm.Provider.Config.Name, pm.Mapping.Upstream))
 			c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), finalJSON)
 			return
 		}
 
-		// 真正成功完成流式传输：输出唯一终态 ✅，并记录总耗时
-		log_helper.Info(fmt.Sprintf("✅ %s[%s] %s %s %s -> %s/%s", reqTag, formatDuration(time.Since(startTime)), aliasModel, attemptTag, operation, pm.Provider.Config.Name, pm.Mapping.Upstream))
+		// 真正成功完成流式传输：输出唯一终态 ✅，并记录总耗时与 token 统计
+		log_helper.Info(fmt.Sprintf("✅ %s[%s]%s %s %s %s -> %s/%s", reqTag, formatDuration(time.Since(startTime)), formatTokenUsage(usage), aliasModel, attemptTag, operation, pm.Provider.Config.Name, pm.Mapping.Upstream))
 		c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), finalJSON)
 		return
 	}
 
 	// 首包前客户端已断开：输出唯一终态 ⛔ 并退出
 	if ctx.Request.Context().Err() != nil {
-		log_helper.Error(fmt.Sprintf("⛔ %s[%s] %s %s client disconnected, aborted, tried: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, operation, triedProviders))
+		log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s client disconnected, aborted, tried: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, operation, triedProviders))
 		return
 	}
 
 	// 所有供应商都失败，输出唯一终态 ⛔
 	errMsg := fmt.Sprintf("all providers failed: %v", lastErr)
-	log_helper.Error(fmt.Sprintf("⛔ %s[%s] %s %s all providers failed: %v, tried: %v", reqTag, formatDuration(time.Since(startTime)), aliasModel, operation, lastErr, triedProviders))
+	log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s all providers failed: %v, tried: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, operation, lastErr, triedProviders))
 	c.maybeLogUpstreamError(reqTag, startTime, errMsg, triedProviders)
 	c.sendError(ctx, http.StatusBadGateway, "upstream_error", errMsg)
 }
@@ -1207,14 +1302,19 @@ func hasNonEmptyStreamContent(line []byte) bool {
 }
 
 // streamResponseWithBufferedLines 流式传输响应（包含已缓冲的行）
-// detailEnabled 为 true 时，在转发的同时收集 SSE chunk，结束后返回拼装出的最终 JSON 供详情日志打印。
-func (c *Controller) streamResponseWithBufferedLines(ctx *gin.Context, resp *http.Response, reader *bufio.Reader, bufferedLines [][]byte, upstreamModel, aliasModel string, detailEnabled bool) []byte {
+// detailEnabled 为 true 时，在转发的同时收集 SSE chunk，结束后返回拼装出的最终 JSON 供详情日志打印；
+// parseUsage 为 true（仅 completions）时零额外开销地捕获尾部 chunk 返回的 token usage。
+func (c *Controller) streamResponseWithBufferedLines(ctx *gin.Context, resp *http.Response, reader *bufio.Reader, bufferedLines [][]byte, upstreamModel, aliasModel string, detailEnabled, parseUsage bool) ([]byte, tokenUsage) {
 	defer resp.Body.Close()
 
 	// collect 仅在详情日志开启时提取 SSE data: 后的负载；空行/[DONE] 等非 JSON
 	// 由 assembleStreamFinalJSON 统一用 json.Valid 过滤，这里不做判断。
 	var collected [][]byte
+	var usage tokenUsage
 	collect := func(line []byte) {
+		if parseUsage {
+			mergeTokenUsage(&usage, extractTokenUsage(line))
+		}
 		if !detailEnabled {
 			return
 		}
@@ -1224,7 +1324,7 @@ func (c *Controller) streamResponseWithBufferedLines(ctx *gin.Context, resp *htt
 	flusher, ok := ctx.Writer.(http.Flusher)
 	if !ok {
 		c.sendError(ctx, http.StatusInternalServerError, "server_error", "streaming not supported")
-		return assembleStreamFinalJSON(collected)
+		return assembleStreamFinalJSON(collected), usage
 	}
 
 	ctx.Header("Content-Type", "text/event-stream")
@@ -1238,13 +1338,13 @@ func (c *Controller) streamResponseWithBufferedLines(ctx *gin.Context, resp *htt
 		line = processStreamLine(line, upstreamModel, aliasModel)
 		collect(line)
 		if _, writeErr := ctx.Writer.Write(line); writeErr != nil {
-			return assembleStreamFinalJSON(collected)
+			return assembleStreamFinalJSON(collected), usage
 		}
 		flusher.Flush()
 
 		// 检查是否是结束标记
 		if strings.TrimSpace(string(line)) == "data: [DONE]" {
-			return assembleStreamFinalJSON(collected)
+			return assembleStreamFinalJSON(collected), usage
 		}
 	}
 
@@ -1252,6 +1352,9 @@ func (c *Controller) streamResponseWithBufferedLines(ctx *gin.Context, resp *htt
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
+			if parseUsage && err == io.EOF && len(line) > 0 {
+				mergeTokenUsage(&usage, extractTokenUsage(line))
+			}
 			break
 		}
 
@@ -1271,7 +1374,7 @@ func (c *Controller) streamResponseWithBufferedLines(ctx *gin.Context, resp *htt
 		}
 	}
 
-	return assembleStreamFinalJSON(collected)
+	return assembleStreamFinalJSON(collected), usage
 }
 
 // assembleStreamFinalJSON 将收集到的 SSE chunk 原样拼成 JSON 数组 [json, json, ...]，
@@ -1309,7 +1412,7 @@ func (c *Controller) checkModelAccess(ctx *gin.Context, modelName, reqTag, opera
 		if operation != "" {
 			opSegment = " " + operation
 		}
-		log_helper.Warning(fmt.Sprintf("🚫 %s[     0ms] %s%s access denied", reqTag, modelName, opSegment))
+		log_helper.Warning(fmt.Sprintf("🚫 %s[     0ms]%s %s%s access denied", reqTag, emptyTokenTag, modelName, opSegment))
 	}
 
 	code := "model_not_allowed"
