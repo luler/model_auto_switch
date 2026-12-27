@@ -106,6 +106,9 @@ func initOpenAIProxy(engine *gin.Engine) *admin.AdminController {
 		logrus.Warn("OpenAI proxy not configured, skipping")
 		return nil
 	}
+	if err := upstream.ValidateProviderConfigs(config.Providers); err != nil {
+		logrus.Fatalf("Invalid OpenAI proxy config: %v", err)
+	}
 
 	// 创建管理器配置
 	mgrConfig := upstream.ManagerConfig{

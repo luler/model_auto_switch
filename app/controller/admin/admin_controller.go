@@ -764,6 +764,10 @@ func validateSaveConfigRequest(req *SaveConfigRequest) error {
 		}
 	}
 
+	if err := upstream.ValidateProviderConfigs(req.Providers); err != nil {
+		return err
+	}
+
 	return nil
 }
 

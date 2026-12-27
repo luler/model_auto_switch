@@ -537,9 +537,11 @@ func (c *Controller) loadBalanceProviderModels(allModels []upstream.ProviderMode
 	result := make([]upstream.ProviderModel, 0, len(allModels))
 	result = append(result, *selected)
 
+	skippedSelected := false
 	for _, pm := range allModels {
-		// 跳过已选中的（通过 Provider 指针和 Upstream 模型名判断）
-		if pm.Provider == selected.Provider && pm.Mapping.Upstream == selected.Mapping.Upstream {
+		// 跳过已选中的（通过 Provider 指针和完整条目 Upstream 模型名判断，仅跳过一次）
+		if !skippedSelected && pm.Provider == selected.Provider && pm.Mapping.Upstream == selected.Mapping.Upstream {
+			skippedSelected = true
 			continue
 		}
 		result = append(result, pm)
@@ -548,9 +550,9 @@ func (c *Controller) loadBalanceProviderModels(allModels []upstream.ProviderMode
 	return result
 }
 
-// processRequestBody 处理请求体：替换模型名 + 过滤不支持的参数
+// processRequestBody 处理请求体：在构造上游请求的最后一刻忽略第一个 # 及其后缀得到真实上游模型名 + 过滤不支持的参数
 func processRequestBody(body []byte, pm upstream.ProviderModel, aliasModel string) []byte {
-	upstreamModel := pm.Mapping.Upstream
+	upstreamModel := upstream.BaseUpstreamModel(pm.Mapping.Upstream)
 	excludeParams := pm.Provider.Config.ExcludeParams
 
 	// 如果不需要任何处理，直接返回
@@ -611,13 +613,22 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 
 	c.maybeLogBody("📥", reqTag, startTime, "request", body)
 
-	// 限制最大尝试次数
+	// 限制最大尝试次数；若当前存在健康候选，则在同次请求中实时跳过已熔断基名的其余条目；
+	// 若所有候选均已异常（兜底模式），则不跳过，按顺序逐条尝试，成功即恢复对应基名健康。
 	maxAttempts := c.getMaxRetries()
-	if maxAttempts > len(providerModels) {
-		maxAttempts = len(providerModels)
+	hasHealthyCandidate := false
+	for _, pm := range providerModels {
+		if c.getManager().IsModelHealthy(pm.Provider, pm.Mapping.Upstream) {
+			hasHealthyCandidate = true
+			break
+		}
 	}
 
-	for i := 0; i < maxAttempts; i++ {
+	attempts := 0
+	for _, pm := range providerModels {
+		if attempts >= maxAttempts {
+			break
+		}
 		// 检查客户端是否已断开连接，避免无意义的重试
 		if ctx.Request.Context().Err() != nil {
 			lastErr = ctx.Request.Context().Err()
@@ -625,11 +636,18 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 			break
 		}
 
-		pm := providerModels[i]
+		if hasHealthyCandidate && !c.getManager().IsModelHealthy(pm.Provider, pm.Mapping.Upstream) {
+			log_helper.Info(fmt.Sprintf("⏭️ %s[%s]%s %s skip unhealthy base: %s/%s", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, pm.Provider.Config.Name, pm.Mapping.Upstream))
+			continue
+		}
+
+		attemptIdx := attempts
+		attempts++
 		providerName := fmt.Sprintf("%s(%s)", pm.Provider.Config.Name, pm.Mapping.Upstream)
 		triedProviders = append(triedProviders, providerName)
 		// 本次尝试的详情日志标识，沿用成功日志的 #2(retry) 风格
-		attemptTag := formatAttemptTag(i)
+		attemptTag := formatAttemptTag(attemptIdx)
+		realUpstreamModel := upstream.BaseUpstreamModel(pm.Mapping.Upstream)
 
 		reqBody, reqHeaders := processor(body, headers, pm, aliasModel)
 
@@ -642,10 +660,10 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 			lastErr = err
 			// 客户端取消不算上游失败
 			if ctx.Request.Context().Err() != nil {
-				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName))
+				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName))
 				break
 			}
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, err))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, err))
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -658,10 +676,10 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 			lastErr = err
 			// 客户端取消不算上游失败
 			if ctx.Request.Context().Err() != nil {
-				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName))
+				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName))
 				break
 			}
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, err))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, err))
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -669,14 +687,14 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 		// 检查HTTP状态码 - 非200都视为失败
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("upstream returned status %d", resp.StatusCode)
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, resp.StatusCode))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, resp.StatusCode))
 			c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), respBody)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
 
-		// 成功响应 - 替换响应中的模型名为别名并标准化思考字段
-		respBody = processResponseBody(respBody, pm.Mapping.Upstream, aliasModel)
+		// 成功响应 - 替换响应中的真实上游模型名为别名并标准化思考字段
+		respBody = processResponseBody(respBody, realUpstreamModel, aliasModel)
 		c.getManager().RecordSuccess(pm.Provider, aliasModel, pm.Mapping.Upstream)
 		ctx.Data(resp.StatusCode, "application/json", respBody)
 		// 响应已写入客户端后再输出日志，耗时为端到端总耗时；仅 completions 提取 usage
@@ -693,6 +711,10 @@ func (c *Controller) handleProxyRequest(ctx *gin.Context, providerModels []upstr
 	if ctx.Request.Context().Err() != nil {
 		log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s client disconnected, aborted, tried: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, operation, triedProviders))
 		return
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no healthy provider available")
 	}
 
 	// 所有供应商都失败，输出唯一终态 ⛔
@@ -714,13 +736,22 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 
 	c.maybeLogBody("📥", reqTag, startTime, "request", body)
 
-	// 限制最大尝试次数
+	// 限制最大尝试次数；存在健康候选时实时跳过已熔断基名的其余条目；
+	// 若全部异常（兜底模式），按顺序逐条尝试，成功即恢复对应基名健康。
 	maxAttempts := c.getMaxRetries()
-	if maxAttempts > len(providerModels) {
-		maxAttempts = len(providerModels)
+	hasHealthyCandidate := false
+	for _, pm := range providerModels {
+		if c.getManager().IsModelHealthy(pm.Provider, pm.Mapping.Upstream) {
+			hasHealthyCandidate = true
+			break
+		}
 	}
 
-	for i := 0; i < maxAttempts; i++ {
+	attempts := 0
+	for _, pm := range providerModels {
+		if attempts >= maxAttempts {
+			break
+		}
 		// 检查客户端是否已断开连接，避免无意义的重试
 		if ctx.Request.Context().Err() != nil {
 			lastErr = ctx.Request.Context().Err()
@@ -728,11 +759,18 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			break
 		}
 
-		pm := providerModels[i]
+		if hasHealthyCandidate && !c.getManager().IsModelHealthy(pm.Provider, pm.Mapping.Upstream) {
+			log_helper.Info(fmt.Sprintf("⏭️ %s[%s]%s %s skip unhealthy base: %s/%s", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, pm.Provider.Config.Name, pm.Mapping.Upstream))
+			continue
+		}
+
+		attemptIdx := attempts
+		attempts++
 		providerName := fmt.Sprintf("%s(%s)", pm.Provider.Config.Name, pm.Mapping.Upstream)
 		triedProviders = append(triedProviders, providerName)
 		// 本次尝试的详情日志标识，沿用成功日志的 #2(retry) 风格
-		attemptTag := formatAttemptTag(i)
+		attemptTag := formatAttemptTag(attemptIdx)
+		realUpstreamModel := upstream.BaseUpstreamModel(pm.Mapping.Upstream)
 
 		reqBody, reqHeaders := processor(body, headers, pm, aliasModel)
 
@@ -765,10 +803,10 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			}
 			// 客户端取消不算上游失败
 			if ctx.Request.Context().Err() != nil {
-				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName))
+				log_helper.Warning(fmt.Sprintf("🔌 %s[%s]%s %s #%d %s %s client disconnected", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName))
 				break
 			}
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, lastErr))
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -779,7 +817,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			errBody := c.readBodyForDetailLog(resp.Body)
 			resp.Body.Close()
 			lastErr = fmt.Errorf("upstream returned status %d", resp.StatusCode)
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, resp.StatusCode))
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: status %d", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, resp.StatusCode))
 			c.maybeLogBody("📤", reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), errBody)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
@@ -854,8 +892,8 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			releaseFirstByte()
 			resp.Body.Close()
 			lastErr = fmt.Errorf("first-byte timeout (%ds)", timeoutSec)
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
-			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, pm.Mapping.Upstream, aliasModel)
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, lastErr))
+			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, realUpstreamModel, aliasModel)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -864,8 +902,8 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			releaseFirstByte()
 			resp.Body.Close()
 			lastErr = streamErr
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
-			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, pm.Mapping.Upstream, aliasModel)
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, lastErr))
+			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, realUpstreamModel, aliasModel)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -875,8 +913,8 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 			releaseFirstByte()
 			resp.Body.Close()
 			lastErr = fmt.Errorf("empty stream: no content generated")
-			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, i+1, operation, providerName, lastErr))
-			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, pm.Mapping.Upstream, aliasModel)
+			log_helper.Warning(fmt.Sprintf("❌ %s[%s]%s %s #%d %s %s failed: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, attempts, operation, providerName, lastErr))
+			c.maybeLogStreamLines(reqTag, startTime, responseLogPrefix(aliasModel, attemptTag, operation, pm), bufferedLines, realUpstreamModel, aliasModel)
 			c.getManager().RecordFailureWithPath(pm.Provider, aliasModel, pm.Mapping.Upstream, upstreamPath)
 			continue
 		}
@@ -888,7 +926,7 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 		c.getManager().RecordSuccess(pm.Provider, aliasModel, pm.Mapping.Upstream)
 		detailEnabled := c.configGetter.IsDetailLogEnabled()
 		parseUsage := upstreamPath == "/v1/chat/completions"
-		finalJSON, usage := c.streamResponseWithBufferedLines(ctx, resp, reader, bufferedLines, pm.Mapping.Upstream, aliasModel, detailEnabled, parseUsage)
+		finalJSON, usage := c.streamResponseWithBufferedLines(ctx, resp, reader, bufferedLines, realUpstreamModel, aliasModel, detailEnabled, parseUsage)
 		// 流转发已结束，释放首字节超时 ctx 资源（resp.Body 已由 streamResponseWithBufferedLines 内部关闭）
 		cancelFirstByte()
 
@@ -909,6 +947,10 @@ func (c *Controller) handleProxyStreamRequest(ctx *gin.Context, providerModels [
 	if ctx.Request.Context().Err() != nil {
 		log_helper.Error(fmt.Sprintf("⛔ %s[%s]%s %s %s client disconnected, aborted, tried: %v", reqTag, formatDuration(time.Since(startTime)), emptyTokenTag, aliasModel, operation, triedProviders))
 		return
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no healthy provider available")
 	}
 
 	// 所有供应商都失败，输出唯一终态 ⛔
@@ -989,7 +1031,7 @@ func multipartHasStream(body []byte, contentType string) bool {
 }
 
 func processMultipartProxyBody(body []byte, headers map[string]string, pm upstream.ProviderModel, aliasModel string, contentType string) ([]byte, map[string]string) {
-	upstreamModel := pm.Mapping.Upstream
+	upstreamModel := upstream.BaseUpstreamModel(pm.Mapping.Upstream)
 	excludeParams := pm.Provider.Config.ExcludeParams
 	if upstreamModel == aliasModel && len(excludeParams) == 0 {
 		return body, headers

@@ -16,6 +16,57 @@ import (
 	"time"
 )
 
+// BaseUpstreamModel 忽略第一个 # 及其后的任意字符，提取真实上游模型基名（如 "deepseek:free#aaa" -> "deepseek:free"）。
+// 不含 # 时原样返回。
+func BaseUpstreamModel(upstreamModel string) string {
+	if idx := strings.IndexByte(upstreamModel, '#'); idx > 0 {
+		return upstreamModel[:idx]
+	}
+	return upstreamModel
+}
+
+// ValidateProviderConfigs 校验供应商名称/endpoint 一致性与同供应商内条目唯一性
+func ValidateProviderConfigs(providers []ProviderConfig) error {
+	providerEndpoints := make(map[string]string, len(providers))
+	for _, p := range providers {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		endpoint := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+		if prevEndpoint, exists := providerEndpoints[name]; exists {
+			if prevEndpoint != endpoint {
+				return fmt.Errorf("供应商 %s 存在重复定义且 endpoint 不一致（%s vs %s）", name, prevEndpoint, endpoint)
+			}
+			return fmt.Errorf("供应商 %s 名称重复，请合并配置", name)
+		}
+		providerEndpoints[name] = endpoint
+
+		seenEntries := make(map[string]int, len(p.ModelMappings))
+		for mIdx, mm := range p.ModelMappings {
+			rawUpstream := strings.TrimSpace(mm.Upstream)
+			if rawUpstream == "" {
+				continue
+			}
+			if strings.HasPrefix(rawUpstream, "#") {
+				return fmt.Errorf("供应商 %s 第 %d 行模型映射的上游模型名无效（%s）：# 前的基名不能为空", name, mIdx+1, rawUpstream)
+			}
+			effectiveAlias := strings.TrimSpace(mm.Alias)
+			if effectiveAlias == "" {
+				effectiveAlias = rawUpstream
+			}
+			entryKey := statsKey(effectiveAlias, rawUpstream)
+			if prevIdx, exists := seenEntries[entryKey]; exists {
+				base := BaseUpstreamModel(rawUpstream)
+				return fmt.Errorf("供应商 %s 第 %d 行与第 %d 行模型映射重复（别名 %s -> 上游 %s），同上游多条目请使用 #后缀 区分（如 %s#r1）",
+					name, prevIdx+1, mIdx+1, effectiveAlias, rawUpstream, base)
+			}
+			seenEntries[entryKey] = mIdx
+		}
+	}
+	return nil
+}
+
 // 模型特性常量
 const (
 	FeatureNoImage = "no_image" // 不支持图片输入
@@ -84,25 +135,25 @@ type ProviderModel struct {
 	Mapping  ModelMapping
 }
 
-// ModelHealth 模型健康状态（按 upstream 存储）
+// ModelHealth 模型健康状态（按供应商 + 上游基名共享）
 type ModelHealth struct {
 	Healthy          atomic.Bool  // 是否健康
-	FailureCount     atomic.Int32 // 连续失败次数
 	LastFailure      atomic.Int64 // 上次失败时间戳(秒)
 	LastCheckTime    atomic.Int64 // 上次健康检查时间戳(纳秒)
 	RecoveryAttempts atomic.Int32 // 连续恢复探测失败次数（用于退避计算）
 	UnhealthySince   atomic.Int64 // 开始异常的时间戳(秒)，健康时为0
 	lastFailurePath  atomic.Value // 上次失败的接口路径（用于恢复探测）
-	maxFailures      int          // 该模型的连续失败阈值
 	recoverMutex     sync.Mutex   // 恢复检查互斥锁，防止并发重复检查
 }
 
-// ModelStats 模型统计数据（按 alias+upstream 组合存储）
+// ModelStats 模型统计数据（按 alias+完整条目名 独立存储，连续失败计数同样条目独立）
 type ModelStats struct {
-	TodaySuccess atomic.Int64 // 今日成功请求数
-	TodayFailure atomic.Int64 // 今日失败请求数
-	TotalSuccess atomic.Int64 // 总成功请求数
-	TotalFailure atomic.Int64 // 总失败请求数
+	TodaySuccess        atomic.Int64 // 今日成功请求数
+	TodayFailure        atomic.Int64 // 今日失败请求数
+	TotalSuccess        atomic.Int64 // 总成功请求数
+	TotalFailure        atomic.Int64 // 总失败请求数
+	ConsecutiveFailures atomic.Int32 // 该条目的连续失败次数（独立计数，达阈值后联动标记同基名异常）
+	maxFailures         int          // 该条目的连续失败阈值
 }
 
 // ModelStatsSnapshot 模型统计快照（含健康状态，统一落盘）
@@ -278,26 +329,26 @@ func NewManager(configs []ProviderConfig, mgrConfig ManagerConfig) *Manager {
 		for i, mm := range cfg.ModelMappings {
 			p.modelIndex[mm.Alias] = append(p.modelIndex[mm.Alias], i)
 
-			// 初始化该upstream的健康状态（基于upstream而不是alias）
-			// 同一个upstream只初始化一次，避免重复创建ModelHealth
-			if _, exists := p.modelHealths[mm.Upstream]; !exists {
-				maxFailures := m.maxFailures // 默认使用全局配置
-				if mm.MaxFailures != nil && *mm.MaxFailures > 0 {
-					maxFailures = *mm.MaxFailures // 如果配置了专门用于该模型的值，则覆盖
-				}
-				health := &ModelHealth{
-					maxFailures: maxFailures,
-				}
+			// 初始化该上游基名的健康状态（同一供应商内同基名条目共享健康/异常/冷却/恢复状态）
+			baseUpstream := BaseUpstreamModel(mm.Upstream)
+			if _, exists := p.modelHealths[baseUpstream]; !exists {
+				health := &ModelHealth{}
 				health.Healthy.Store(true)
 				health.LastCheckTime.Store(0) // 初始化为0，确保第一次检查可以触发
 				// 确保每个ModelHealth都有独立的mutex
-				p.modelHealths[mm.Upstream] = health
+				p.modelHealths[baseUpstream] = health
 			}
 
-			// 初始化该 alias+upstream 组合的统计数据
-			statsKey := mm.Alias + "|" + mm.Upstream
+			// 初始化该 alias+完整条目名 组合的条目级统计与独立连续失败计数
+			entryMaxFailures := m.maxFailures
+			if mm.MaxFailures != nil && *mm.MaxFailures > 0 {
+				entryMaxFailures = *mm.MaxFailures
+			}
+			statsKey := statsKey(mm.Alias, mm.Upstream)
 			if _, exists := p.modelStats[statsKey]; !exists {
-				p.modelStats[statsKey] = &ModelStats{}
+				p.modelStats[statsKey] = &ModelStats{
+					maxFailures: entryMaxFailures,
+				}
 			}
 		}
 
@@ -326,17 +377,40 @@ func (p *Provider) GetModelMapping(alias string, mappingIdx int) *ModelMapping {
 	return nil
 }
 
-// GetModelTimeout 获取指定上游模型的有效超时时间
-// 如果模型单独配置了 timeout > 0 则使用模型配置，否则回退到供应商默认超时时间
+// GetModelTimeout 获取指定上游模型（或基名）的有效超时时间
+// 如果模型单独配置了 timeout > 0 则使用模型配置（优先精确匹配，其次匹配同基名条目），否则回退到供应商默认超时时间
 func (p *Provider) GetModelTimeout(upstreamModel string) time.Duration {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	base := BaseUpstreamModel(upstreamModel)
+	var baseTimeout int
 	for _, mm := range p.Config.ModelMappings {
-		if mm.Upstream == upstreamModel && mm.Timeout > 0 {
+		if mm.Timeout <= 0 {
+			continue
+		}
+		if mm.Upstream == upstreamModel {
 			return time.Duration(mm.Timeout) * time.Second
 		}
+		if baseTimeout == 0 && BaseUpstreamModel(mm.Upstream) == base {
+			baseTimeout = mm.Timeout
+		}
+	}
+	if baseTimeout > 0 {
+		return time.Duration(baseTimeout) * time.Second
 	}
 	return time.Duration(p.Config.Timeout) * time.Second
+}
+
+// IsModelHealthy 检查指定供应商内该条目所属基名当前是否健康
+func (m *Manager) IsModelHealthy(p *Provider, upstreamModel string) bool {
+	if p == nil {
+		return false
+	}
+	base := BaseUpstreamModel(upstreamModel)
+	if health, exists := p.modelHealths[base]; exists {
+		return health.Healthy.Load()
+	}
+	return true
 }
 
 // GetProviderModels 获取所有支持指定别名的 ProviderModel 组合（按优先级和权重排序）
@@ -373,8 +447,9 @@ func (m *Manager) GetProviderModelsFiltered(alias string, filter func(ModelMappi
 				}
 				continue
 			}
-			// 检查该upstream是否健康（使用上游模型名作为key）
-			if health, exists := p.modelHealths[mm.Upstream]; exists && health.Healthy.Load() {
+			// 检查该条目所属基名是否健康（同供应商内同基名共享健康状态，熔断时该基名所有条目一并跳过）
+			baseUpstream := BaseUpstreamModel(mm.Upstream)
+			if health, exists := p.modelHealths[baseUpstream]; exists && health.Healthy.Load() {
 				candidates = append(candidates, pm)
 			} else {
 				unhealthyFallback = append(unhealthyFallback, pm)
@@ -528,27 +603,41 @@ func (m *Manager) supportsModel(p *Provider, model string) bool {
 	return false
 }
 
+// resetBaseConsecutiveFailures 重置同供应商下指定基名所有条目的连续失败计数（基名从异常恢复健康时调用）
+func (p *Provider) resetBaseConsecutiveFailures(baseUpstream string) {
+	for _, mm := range p.Config.ModelMappings {
+		if BaseUpstreamModel(mm.Upstream) != baseUpstream {
+			continue
+		}
+		if stats, exists := p.modelStats[statsKey(mm.Alias, mm.Upstream)]; exists {
+			stats.ConsecutiveFailures.Store(0)
+		}
+	}
+}
+
 // RecordSuccess 记录成功请求
 func (m *Manager) RecordSuccess(p *Provider, alias string, upstreamModel string) {
 	m.resetDailyCountersIfNeeded()
 	p.totalReqs.Add(1)
 	p.successReqs.Add(1)
 
-	// 记录 alias+upstream 组合的统计数据
+	// 记录 alias+完整条目名 的条目级统计数据，并清零本条目的连续失败计数
 	key := statsKey(alias, upstreamModel)
 	if stats, exists := p.modelStats[key]; exists {
 		stats.TodaySuccess.Add(1)
 		stats.TotalSuccess.Add(1)
+		stats.ConsecutiveFailures.Store(0)
 	}
 
-	// 重置该upstream的失败计数（健康状态按 upstream 维度）
-	if health, exists := p.modelHealths[upstreamModel]; exists {
-		health.FailureCount.Store(0)
+	// 同基名共享健康状态：若此前处于异常状态，则联动恢复同基名全部条目并重置其连续失败计数
+	baseUpstream := BaseUpstreamModel(upstreamModel)
+	if health, exists := p.modelHealths[baseUpstream]; exists {
 		health.RecoveryAttempts.Store(0)
 		if !health.Healthy.Load() {
 			health.Healthy.Store(true)
 			health.UnhealthySince.Store(0)
-			log_helper.Info(fmt.Sprintf("💚 Provider %s upstream model %s recovered and marked as healthy", p.Config.Name, upstreamModel))
+			p.resetBaseConsecutiveFailures(baseUpstream)
+			log_helper.Info(fmt.Sprintf("💚 Provider %s upstream model %s recovered and marked as healthy", p.Config.Name, baseUpstream))
 		}
 	}
 }
@@ -563,25 +652,35 @@ func (m *Manager) RecordFailureWithPath(p *Provider, alias string, upstreamModel
 	m.resetDailyCountersIfNeeded()
 	p.totalReqs.Add(1)
 
-	// 记录 alias+upstream 组合的统计数据
+	// 记录 alias+完整条目名 的条目级统计数据及独立连续失败计数
+	var failures int32
+	threshold := m.maxFailures
 	key := statsKey(alias, upstreamModel)
 	if stats, exists := p.modelStats[key]; exists {
 		stats.TodayFailure.Add(1)
 		stats.TotalFailure.Add(1)
+		failures = stats.ConsecutiveFailures.Add(1)
+		if stats.maxFailures > 0 {
+			threshold = stats.maxFailures
+		}
 	}
 
-	// 记录该upstream的失败（健康状态按 upstream 维度）
-	if health, exists := p.modelHealths[upstreamModel]; exists {
-		failures := health.FailureCount.Add(1)
+	// 仅当该条目自身连续失败达到阈值时，将同供应商内同基名共享健康状态标记为异常
+	baseUpstream := BaseUpstreamModel(upstreamModel)
+	if health, exists := p.modelHealths[baseUpstream]; exists {
 		health.LastFailure.Store(time.Now().Unix())
 		if path != "" {
 			health.lastFailurePath.Store(path)
 		}
 
-		if int(failures) >= health.maxFailures && health.Healthy.Load() {
+		if int(failures) >= threshold && health.Healthy.Load() {
 			health.Healthy.Store(false)
 			health.UnhealthySince.Store(time.Now().Unix())
-			log_helper.Warning(fmt.Sprintf("🔴 Provider %s upstream model %s marked as unhealthy after %d consecutive failures", p.Config.Name, upstreamModel, failures))
+			if upstreamModel != baseUpstream {
+				log_helper.Warning(fmt.Sprintf("🔴 Provider %s model %s (%s, base: %s) marked as unhealthy after %d consecutive failures", p.Config.Name, alias, upstreamModel, baseUpstream, failures))
+			} else {
+				log_helper.Warning(fmt.Sprintf("🔴 Provider %s model %s (%s) marked as unhealthy after %d consecutive failures", p.Config.Name, alias, upstreamModel, failures))
+			}
 		}
 	}
 }
@@ -672,10 +771,10 @@ func (m *Manager) buildStatsSnapshot() StatsSnapshotFile {
 			if !exists {
 				continue
 			}
-			// 健康状态按 upstream 维度取（同一 upstream 多 alias 共享）
+			// 健康状态按基名维度取（同供应商内同基名多条目/多 alias 共享）
 			healthy, unhealthySince := true, int64(0)
 			recoveryAttempts, lastCheckTime := int32(0), int64(0)
-			if health, exists := p.modelHealths[mm.Upstream]; exists {
+			if health, exists := p.modelHealths[BaseUpstreamModel(mm.Upstream)]; exists {
 				healthy = health.Healthy.Load()
 				unhealthySince = health.UnhealthySince.Load()
 				recoveryAttempts = health.RecoveryAttempts.Load()
@@ -745,10 +844,11 @@ func (m *Manager) ImportStatsSnapshot(snapshot StatsSnapshotFile) {
 			}
 		}
 
-		// 恢复健康状态（upstream 维度，去重）
-		if !restoredHealth[item.ProviderName+"|"+item.UpstreamModel] {
+		// 恢复健康状态（按供应商 + 上游基名维度去重）
+		baseUpstream := BaseUpstreamModel(item.UpstreamModel)
+		if !restoredHealth[item.ProviderName+"|"+baseUpstream] {
 			p.mu.RLock()
-			health, exists := p.modelHealths[item.UpstreamModel]
+			health, exists := p.modelHealths[baseUpstream]
 			p.mu.RUnlock()
 			if exists {
 				health.Healthy.Store(item.Healthy)
@@ -756,7 +856,7 @@ func (m *Manager) ImportStatsSnapshot(snapshot StatsSnapshotFile) {
 				health.RecoveryAttempts.Store(item.RecoveryAttempts)
 				health.LastCheckTime.Store(item.LastCheckTime)
 			}
-			restoredHealth[item.ProviderName+"|"+item.UpstreamModel] = true
+			restoredHealth[item.ProviderName+"|"+baseUpstream] = true
 		}
 	}
 
@@ -929,10 +1029,10 @@ func (m *Manager) tryRecoverImageModel(p *Provider, upstreamModel string) {
 
 	if testResp.StatusCode == http.StatusOK || testResp.StatusCode == http.StatusBadRequest {
 		if health, exists := p.modelHealths[upstreamModel]; exists {
-			health.FailureCount.Store(0)
 			health.Healthy.Store(true)
 			health.RecoveryAttempts.Store(0)
 			health.UnhealthySince.Store(0)
+			p.resetBaseConsecutiveFailures(upstreamModel)
 		}
 		log_helper.Info(fmt.Sprintf("💚 Recovery check %s/%s: recovered by image generations (status %d)", p.Config.Name, upstreamModel, testResp.StatusCode))
 	} else {
@@ -976,10 +1076,10 @@ func (m *Manager) tryRecoverChatModel(p *Provider, upstreamModel string) {
 	// 检查completions响应：200表示成功，或者400表示模型可能不兼容但服务可用
 	if testResp.StatusCode == http.StatusOK || testResp.StatusCode == http.StatusBadRequest {
 		if health, exists := p.modelHealths[upstreamModel]; exists {
-			health.FailureCount.Store(0)
 			health.Healthy.Store(true)
 			health.RecoveryAttempts.Store(0)
 			health.UnhealthySince.Store(0)
+			p.resetBaseConsecutiveFailures(upstreamModel)
 		}
 		log_helper.Info(fmt.Sprintf("💚 Recovery check %s/%s: recovered (status %d)", p.Config.Name, upstreamModel, testResp.StatusCode))
 	} else {
@@ -1029,12 +1129,13 @@ func (m *Manager) CheckHealthNow(providerName, upstreamModel string) []HealthChe
 	var targets []checkTarget
 
 	if providerName != "" && upstreamModel != "" {
-		// 单个检查：查找指定供应商和模型
+		// 单个检查：按基名查找指定供应商的共享健康状态
+		targetBase := BaseUpstreamModel(upstreamModel)
 		m.mu.RLock()
 		for _, p := range m.providers {
 			if p.Config.Name == providerName {
-				if _, exists := p.modelHealths[upstreamModel]; exists {
-					targets = append(targets, checkTarget{provider: p, upstream: upstreamModel})
+				if _, exists := p.modelHealths[targetBase]; exists {
+					targets = append(targets, checkTarget{provider: p, upstream: targetBase})
 				}
 				break
 			}
@@ -1042,7 +1143,7 @@ func (m *Manager) CheckHealthNow(providerName, upstreamModel string) []HealthChe
 		m.mu.RUnlock()
 		// 未找到目标，直接返回失败
 		if len(targets) == 0 {
-			return []HealthCheckResult{{ProviderName: providerName, UpstreamModel: upstreamModel, Healthy: false}}
+			return []HealthCheckResult{{ProviderName: providerName, UpstreamModel: targetBase, Healthy: false}}
 		}
 	} else {
 		// 批量检查：收集所有异常模型
@@ -1115,10 +1216,10 @@ func (m *Manager) GetStats() []ProviderStats {
 		allModelsHealthy := true
 
 		for _, mm := range p.Config.ModelMappings {
-			// 获取健康状态（按 upstream 维度）
+			// 获取健康状态（按基名维度共享）
 			var healthy bool = true
 			var unhealthySince int64
-			if health, exists := p.modelHealths[mm.Upstream]; exists {
+			if health, exists := p.modelHealths[BaseUpstreamModel(mm.Upstream)]; exists {
 				healthy = health.Healthy.Load()
 				if !healthy {
 					allModelsHealthy = false
