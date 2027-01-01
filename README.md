@@ -198,10 +198,9 @@ recovery_max_interval: 3600
 
 ### 工作原理
 
-1. **综合优先级** = Provider.Priority + Model.Priority
-2. **综合权重** = Provider.Weight × Model.Weight
-3. 优先选择**综合优先级最小**的候选
-4. 同优先级内按**综合权重**进行加权轮询
+1. **优先级排序（不相加，数值越小越优先）**：先比较 `Model.Priority`，只有 `Model.Priority` 相同时才比较 `Provider.Priority`
+2. **权重调度（不相乘，数值越大占比越高）**：优先选择最高优先级组 `(Model.Priority, Provider.Priority)`；组内故障转移排序为 `Model.Weight DESC, Provider.Weight DESC`
+3. **加权轮询**：最高优先级组内优先按 `Model.Weight` 加权轮询，只有 `Model.Weight` 相同的候选之间才会再按 `Provider.Weight` 加权轮询
 
 ### 示例：同别名多模型负载均衡
 

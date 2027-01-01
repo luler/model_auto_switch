@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,8 +212,10 @@ type ProviderModelHealth struct {
 	TotalReqs         int64    `json:"total_requests"`         // 总请求数
 	SuccessReqs       int64    `json:"success_requests"`       // 成功请求数
 	SuccessRate       float64  `json:"success_rate"`           // 成功率(%)
-	Priority          int      `json:"priority"`               // 优先级
-	Weight            int      `json:"weight"`                 // 权重
+	Priority          int      `json:"priority"`               // 模型优先级
+	ProviderPriority  int      `json:"provider_priority"`      // 供应商优先级
+	Weight            int      `json:"weight"`                 // 模型权重
+	ProviderWeight    int      `json:"provider_weight"`        // 供应商权重
 	Timeout           int      `json:"timeout"`                // 超时时间（秒）
 	Features          []string `json:"features,omitempty"`     // 模型特性
 }
@@ -233,6 +236,7 @@ type Manager struct {
 	providers         []*Provider
 	mu                sync.RWMutex
 	roundRobinCounter atomic.Uint64
+	tieBreakCounter   atomic.Uint64
 
 	// 配置
 	maxFailures           int           // 最大连续失败次数，超过后标记为不健康
@@ -414,8 +418,7 @@ func (m *Manager) IsModelHealthy(p *Provider, upstreamModel string) bool {
 }
 
 // GetProviderModels 获取所有支持指定别名的 ProviderModel 组合（按优先级和权重排序）
-// 综合优先级 = Provider.Priority + Model.Priority
-// 综合权重 = Provider.Weight * Model.Weight
+// 排序规则：Model.Priority ASC, Provider.Priority ASC, Model.Weight DESC, Provider.Weight DESC（不相加、不相乘）
 func (m *Manager) GetProviderModels(alias string) []ProviderModel {
 	return m.GetProviderModelsFiltered(alias, nil, nil)
 }
@@ -462,62 +465,47 @@ func (m *Manager) GetProviderModelsFiltered(alias string, filter func(ModelMappi
 		candidates = unhealthyFallback
 	}
 
-	// 按综合优先级分组，然后在同优先级内按综合权重排序
+	// 排序规则：先模型优先级（小到大），相同时再看供应商优先级（小到大），
+	// 再按模型权重（大到小），模型权重相同时再看供应商权重（大到小）
 	if len(candidates) <= 1 {
 		return candidates
 	}
 
-	// 计算综合优先级并分组
-	prioritySet := make(map[int][]ProviderModel)
-	for _, pm := range candidates {
-		// 综合优先级 = Provider.Priority + Model.Priority
-		combinedPriority := pm.Provider.Config.Priority + pm.Mapping.Priority
-		prioritySet[combinedPriority] = append(prioritySet[combinedPriority], pm)
-	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return compareProviderModelOrder(candidates[i], candidates[j]) < 0
+	})
 
-	// 获取排序后的优先级列表
-	priorities := make([]int, 0, len(prioritySet))
-	for p := range prioritySet {
-		priorities = append(priorities, p)
-	}
-	// 排序优先级（数值小的在前）
-	for i := 0; i < len(priorities)-1; i++ {
-		for j := i + 1; j < len(priorities); j++ {
-			if priorities[i] > priorities[j] {
-				priorities[i], priorities[j] = priorities[j], priorities[i]
-			}
-		}
-	}
-
-	// 按优先级顺序组装结果，同优先级按综合权重排序（权重大的在前）
-	var result []ProviderModel
-	for _, priority := range priorities {
-		group := prioritySet[priority]
-		// 同优先级内按综合权重排序（权重大的在前）
-		for i := 0; i < len(group)-1; i++ {
-			for j := i + 1; j < len(group); j++ {
-				// 综合权重 = Provider.Weight * Model.Weight
-				weightI := group[i].Provider.Config.Weight * group[i].Mapping.Weight
-				weightJ := group[j].Provider.Config.Weight * group[j].Mapping.Weight
-				if weightI < weightJ {
-					group[i], group[j] = group[j], group[i]
-				}
-			}
-		}
-		result = append(result, group...)
-	}
-
-	return result
+	return candidates
 }
 
-// GetCombinedPriority 获取 ProviderModel 的综合优先级
-func (pm *ProviderModel) GetCombinedPriority() int {
-	return pm.Provider.Config.Priority + pm.Mapping.Priority
-}
-
-// GetCombinedWeight 获取 ProviderModel 的综合权重
-func (pm *ProviderModel) GetCombinedWeight() int {
-	return pm.Provider.Config.Weight * pm.Mapping.Weight
+// compareProviderModelOrder 比较两个候选模型的排序顺序（类似 SQL ORDER BY）
+// 规则：Model.Priority ASC, Provider.Priority ASC, Model.Weight DESC, Provider.Weight DESC
+func compareProviderModelOrder(a, b ProviderModel) int {
+	if a.Mapping.Priority != b.Mapping.Priority {
+		if a.Mapping.Priority < b.Mapping.Priority {
+			return -1
+		}
+		return 1
+	}
+	if a.Provider.Config.Priority != b.Provider.Config.Priority {
+		if a.Provider.Config.Priority < b.Provider.Config.Priority {
+			return -1
+		}
+		return 1
+	}
+	if a.Mapping.Weight != b.Mapping.Weight {
+		if a.Mapping.Weight > b.Mapping.Weight {
+			return -1
+		}
+		return 1
+	}
+	if a.Provider.Config.Weight != b.Provider.Config.Weight {
+		if a.Provider.Config.Weight > b.Provider.Config.Weight {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // GetTimeout 获取 ProviderModel 的有效超时时间
@@ -550,19 +538,29 @@ func (m *Manager) SelectProviderModel(alias string) *ProviderModel {
 	return m.SelectProviderModelFrom(m.GetProviderModels(alias))
 }
 
-// SelectProviderModelFrom 从已排序的候选列表中按最高优先级组加权轮询选择一个
+// SelectProviderModelFrom 从候选列表中按最高优先级组选择一个首选模型
+// 优先级规则：先比 Model.Priority（小到大），相同时再比 Provider.Priority（小到大）
+// 权重规则：同优先级组内优先按 Model.Weight 加权轮询；Model.Weight 相同时再按 Provider.Weight 加权轮询
 func (m *Manager) SelectProviderModelFrom(candidates []ProviderModel) *ProviderModel {
 	if len(candidates) == 0 {
 		return nil
 	}
 
-	// 找出最高（综合）优先级
-	minPriority := candidates[0].GetCombinedPriority()
+	// 找出最高优先级（Model.Priority ASC, Provider.Priority ASC）
+	bestModelPriority := candidates[0].Mapping.Priority
+	bestProviderPriority := candidates[0].Provider.Config.Priority
+	for _, pm := range candidates[1:] {
+		if pm.Mapping.Priority < bestModelPriority ||
+			(pm.Mapping.Priority == bestModelPriority && pm.Provider.Config.Priority < bestProviderPriority) {
+			bestModelPriority = pm.Mapping.Priority
+			bestProviderPriority = pm.Provider.Config.Priority
+		}
+	}
 
-	// 筛选出最高优先级的
+	// 筛选出最高优先级组
 	var topPriority []ProviderModel
 	for _, pm := range candidates {
-		if pm.GetCombinedPriority() == minPriority {
+		if pm.Mapping.Priority == bestModelPriority && pm.Provider.Config.Priority == bestProviderPriority {
 			topPriority = append(topPriority, pm)
 		}
 	}
@@ -571,25 +569,81 @@ func (m *Manager) SelectProviderModelFrom(candidates []ProviderModel) *ProviderM
 		return &topPriority[0]
 	}
 
-	// 加权轮询（使用综合权重）
-	totalWeight := 0
+	// 同优先级组内按 Model.Weight 降序分组（不与 Provider.Weight 相乘）
+	groupMap := make(map[int][]ProviderModel)
+	modelWeights := make([]int, 0)
 	for _, pm := range topPriority {
-		totalWeight += pm.GetCombinedWeight()
+		mw := pm.Mapping.Weight
+		if mw <= 0 {
+			mw = 1
+		}
+		if _, exists := groupMap[mw]; !exists {
+			modelWeights = append(modelWeights, mw)
+		}
+		groupMap[mw] = append(groupMap[mw], pm)
 	}
+	sort.Slice(modelWeights, func(i, j int) bool {
+		return modelWeights[i] > modelWeights[j]
+	})
 
-	// Add(1) 返回加1后的值，所以用 counter-1 让轮询从索引0开始
+	// 加权轮询选择模型权重组；若所有候选模型权重相同，直接进入供应商权重轮询
 	counter := m.roundRobinCounter.Add(1)
-	targetWeight := int((counter - 1) % uint64(totalWeight))
-
-	currentWeight := 0
-	for i := range topPriority {
-		currentWeight += topPriority[i].GetCombinedWeight()
-		if targetWeight < currentWeight {
-			return &topPriority[i]
+	var selectedGroup []ProviderModel
+	if len(modelWeights) == 1 {
+		selectedGroup = groupMap[modelWeights[0]]
+	} else {
+		totalModelWeight := 0
+		for _, mw := range modelWeights {
+			totalModelWeight += mw * len(groupMap[mw])
+		}
+		targetWeight := int((counter - 1) % uint64(totalModelWeight))
+		currentWeight := 0
+		for _, mw := range modelWeights {
+			currentWeight += mw * len(groupMap[mw])
+			if targetWeight < currentWeight {
+				selectedGroup = groupMap[mw]
+				break
+			}
+		}
+		if len(selectedGroup) == 0 {
+			selectedGroup = groupMap[modelWeights[0]]
 		}
 	}
 
-	return &topPriority[0]
+	if len(selectedGroup) == 1 {
+		return &selectedGroup[0]
+	}
+
+	// 模型权重相同的候选之间按 Provider.Weight 降序排序并加权轮询
+	sort.SliceStable(selectedGroup, func(i, j int) bool {
+		return selectedGroup[i].Provider.Config.Weight > selectedGroup[j].Provider.Config.Weight
+	})
+	totalProviderWeight := 0
+	for _, pm := range selectedGroup {
+		pw := pm.Provider.Config.Weight
+		if pw <= 0 {
+			pw = 1
+		}
+		totalProviderWeight += pw
+	}
+	providerCounter := counter - 1
+	if len(modelWeights) > 1 {
+		providerCounter = m.tieBreakCounter.Add(1) - 1
+	}
+	targetProviderWeight := int(providerCounter % uint64(totalProviderWeight))
+	currentProviderWeight := 0
+	for i := range selectedGroup {
+		pw := selectedGroup[i].Provider.Config.Weight
+		if pw <= 0 {
+			pw = 1
+		}
+		currentProviderWeight += pw
+		if targetProviderWeight < currentProviderWeight {
+			return &selectedGroup[i]
+		}
+	}
+
+	return &selectedGroup[0]
 }
 
 // supportsModel 检查供应商是否支持模型
@@ -1265,7 +1319,9 @@ func (m *Manager) GetStats() []ProviderStats {
 				SuccessReqs:       modelSuccess,
 				SuccessRate:       modelRate,
 				Priority:          mm.Priority,
+				ProviderPriority:  p.Config.Priority,
 				Weight:            mm.Weight,
+				ProviderWeight:    p.Config.Weight,
 				Timeout:           mm.Timeout,
 				Features:          mm.Features,
 			})

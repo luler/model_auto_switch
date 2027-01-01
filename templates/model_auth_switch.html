@@ -1752,7 +1752,7 @@
                                 <span v-else style="color: #cbd5e1;">-</span>
                             </td>
                             <td style="text-align: center;">
-                                <span class="priority-weight-badge" :title="'优先级: ' + (model.priority ?? 0) + ' / 权重: ' + (model.weight ?? 1)">
+                                <span class="priority-weight-badge" :title="'优先级: ' + (model.priority ?? 0) + ' (供应商: ' + (model.provider_priority ?? 0) + ') / 权重: ' + (model.weight ?? 1) + ' (供应商: ' + (model.provider_weight ?? 1) + ')'">
                                     {{ model.priority ?? 0 }}/{{ model.weight ?? 1 }}
                                 </span>
                             </td>
@@ -3246,14 +3246,20 @@
                     const aliasB = (b.model_alias || '').toLowerCase();
                     const aliasCompare = aliasA.localeCompare(aliasB, undefined, {numeric: true, sensitivity: 'base'});
                     if (aliasCompare !== 0) return aliasCompare;
-                    // 2. 按优先级升序（小到大，越小越优先）
+                    // 2. 按优先级升序（先模型优先级，相同时再看供应商优先级）
                     const priorityA = a.priority || 0;
                     const priorityB = b.priority || 0;
                     if (priorityA !== priorityB) return priorityA - priorityB;
-                    // 3. 按权重降序（大到小）
+                    const providerPriorityA = a.provider_priority || 0;
+                    const providerPriorityB = b.provider_priority || 0;
+                    if (providerPriorityA !== providerPriorityB) return providerPriorityA - providerPriorityB;
+                    // 3. 按权重降序（先模型权重，相同时再看供应商权重）
                     const weightA = a.weight || 1;
                     const weightB = b.weight || 1;
-                    return weightB - weightA || a.default_index - b.default_index;
+                    if (weightA !== weightB) return weightB - weightA;
+                    const providerWeightA = a.provider_weight || 1;
+                    const providerWeightB = b.provider_weight || 1;
+                    return providerWeightB - providerWeightA || a.default_index - b.default_index;
                 };
 
                 if (this.healthSort.order) {
